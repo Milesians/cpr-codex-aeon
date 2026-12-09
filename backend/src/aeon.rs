@@ -6,6 +6,7 @@
 //!   `Prewarm` / `Resume` / `AddUserMessage` / `RespondServerRequest` / `InterruptTurn`
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gateway_plugin_sdk::{
@@ -14,7 +15,7 @@ use gateway_plugin_sdk::{
         host::{AccountHttpRequest, HttpRequest},
         upstream_adapter::{UpstreamFailure, UpstreamFailureKind, UpstreamHttpRequest},
     },
-    client::{HostClient, HostHttpBody, HostHttpResponse},
+    client::{CallCancellation, HostClient, HostHttpBody, HostHttpResponse},
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -22,7 +23,7 @@ use tokio::sync::mpsc;
 use crate::models::{
     ASB_GRPC_FULL_URL, ASB_GRPC_PATH, CODEX_ORIGINATOR, CODEX_PRODUCT_SKU, CODEX_USER_AGENT,
     RPC_ADD_USER_MESSAGE, RPC_ATTACH, RPC_INTERRUPT_TURN, RPC_LIST_MODELS, RPC_PREWARM,
-    RPC_RESPOND_SERVER_REQUEST, RPC_RESUME, clamp_effort_for_model, get_max_model_context_window,
+    RPC_RESPOND_SERVER_REQUEST, RPC_RESUME, clamp_effort_for_model, normalize_effort,
     normalize_service_tier,
 };
 use crate::session::{AeonUsage, PendingCallEntry, PendingTurn, SessionManager, ToolMeta};
@@ -57,12 +58,12 @@ impl AsbError {
                 Some(401) => UpstreamFailureKind::Unauthorized,
                 Some(403) => UpstreamFailureKind::PermissionDenied,
                 Some(429) => {
-                    let info = self
-                        .codex_error_info
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if info.contains("usage_limit") || info.contains("quota") {
+                    if is_quota_exhausted_signal(
+                        self.codex_error_info.as_deref(),
+                        self.error_type.as_deref(),
+                        self.error_code.as_deref(),
+                        &self.message,
+                    ) {
                         UpstreamFailureKind::QuotaExhausted
                     } else {
                         UpstreamFailureKind::RateLimited
@@ -166,6 +167,56 @@ fn parse_retry_after_ms(headers: &[(String, Vec<u8>)]) -> Option<u64> {
     } else {
         None
     }
+}
+
+fn is_quota_exhausted_signal(
+    codex_info: Option<&str>,
+    error_type: Option<&str>,
+    error_code: Option<&str>,
+    message: &str,
+) -> bool {
+    const NEEDLES: [&str; 5] = [
+        "usage_limit",
+        "quota",
+        "insufficient_quota",
+        "billing_hard_limit",
+        "usage limit",
+    ];
+    for candidate in [codex_info, error_type, error_code, Some(message)]
+        .into_iter()
+        .flatten()
+    {
+        let lower = candidate.to_ascii_lowercase();
+        if NEEDLES.iter().any(|n| lower.contains(n)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_retry_after_ms_from_json(val: &Value) -> Option<u64> {
+    let inner = val.get("error").filter(|v| v.is_object()).unwrap_or(val);
+    for obj in [inner, val] {
+        if let Some(ms) = obj
+            .get("retry_after_ms")
+            .or_else(|| obj.get("retryAfterMs"))
+            .and_then(json_as_u64)
+            && ms > 0
+        {
+            return Some(ms);
+        }
+        if let Some(secs) = obj
+            .get("resets_in_seconds")
+            .or_else(|| obj.get("resetsInSeconds"))
+            .or_else(|| obj.get("retry_after"))
+            .or_else(|| obj.get("retryAfter"))
+            .and_then(json_as_u64)
+            && secs > 0
+        {
+            return Some(secs.saturating_mul(1000));
+        }
+    }
+    None
 }
 
 fn json_as_u64(v: &Value) -> Option<u64> {
@@ -309,6 +360,7 @@ struct EmbeddedError {
     error_type: Option<String>,
     error_code: Option<String>,
     message: Option<String>,
+    retry_after_ms: Option<u64>,
 }
 
 fn parse_embedded_error(raw: &str) -> Option<EmbeddedError> {
@@ -344,6 +396,7 @@ fn parse_embedded_error(raw: &str) -> Option<EmbeddedError> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let retry_after_ms = extract_retry_after_ms_from_json(&obj);
     let inferred = raw_status.or_else(|| {
         match (
             error_type.as_deref().unwrap_or(""),
@@ -353,17 +406,25 @@ fn parse_embedded_error(raw: &str) -> Option<EmbeddedError> {
             | (_, "invalid_json_schema" | "invalid_value" | "context_length_exceeded") => Some(400),
             ("authentication_error", _) | (_, "invalid_api_key" | "token_revoked") => Some(401),
             ("permission_error", _) | (_, "permission_denied") => Some(403),
-            ("rate_limit_error", _) | (_, "rate_limit_exceeded") => Some(429),
+            ("rate_limit_error" | "usage_limit_reached", _)
+            | (_, "rate_limit_exceeded" | "usage_limit_reached" | "insufficient_quota") => {
+                Some(429)
+            }
             ("overloaded_error", _) | (_, "server_overloaded") => Some(503),
             _ => None,
         }
     });
-    if inferred.is_some() || error_type.is_some() || error_code.is_some() {
+    if inferred.is_some()
+        || error_type.is_some()
+        || error_code.is_some()
+        || retry_after_ms.is_some()
+    {
         Some(EmbeddedError {
             http_status: inferred,
             error_type,
             error_code,
             message,
+            retry_after_ms,
         })
     } else {
         None
@@ -382,6 +443,8 @@ fn build_asb_error(
         .as_ref()
         .and_then(|e| e.message.clone())
         .unwrap_or(raw_msg);
+    let effective_retry =
+        retry_after_ms.or_else(|| embedded.as_ref().and_then(|e| e.retry_after_ms));
     let ctx_exceeded = is_context_window_exceeded(&message, codex_info.as_deref(), status);
     AsbError {
         message,
@@ -389,7 +452,7 @@ fn build_asb_error(
         error_type: embedded.as_ref().and_then(|e| e.error_type.clone()),
         error_code: embedded.as_ref().and_then(|e| e.error_code.clone()),
         codex_error_info: codex_info,
-        retry_after_ms,
+        retry_after_ms: effective_retry,
         context_window_exceeded: ctx_exceeded,
     }
 }
@@ -532,12 +595,30 @@ async fn call_asb_unary(
         let codex_info = parsed
             .as_ref()
             .and_then(|v| extract_codex_error_info(v.get("error").unwrap_or(v)));
-        return Err(build_asb_error(
-            msg,
-            Some(status),
-            codex_info,
-            retry_after_ms,
-        ));
+        let effective_retry =
+            retry_after_ms.or_else(|| parsed.as_ref().and_then(extract_retry_after_ms_from_json));
+        let mut asb_err = build_asb_error(msg, Some(status), codex_info, effective_retry);
+        if asb_err.error_type.is_none() {
+            asb_err.error_type = parsed.as_ref().and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("type"))
+                    .or_else(|| v.get("type"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && *s != "error")
+                    .map(str::to_owned)
+            });
+        }
+        if asb_err.error_code.is_none() {
+            asb_err.error_code = parsed.as_ref().and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("code"))
+                    .or_else(|| v.get("code"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        }
+        return Err(asb_err);
     }
 
     let val = parsed.unwrap_or_else(|| json!({}));
@@ -549,7 +630,8 @@ async fn call_asb_unary(
             .to_owned();
         let grpc_http = err_obj.get("code").and_then(map_grpc_code_to_http);
         let codex_info = extract_codex_error_info(err_obj);
-        return Err(build_asb_error(msg, grpc_http, codex_info, retry_after_ms));
+        let effective_retry = retry_after_ms.or_else(|| extract_retry_after_ms_from_json(err_obj));
+        return Err(build_asb_error(msg, grpc_http, codex_info, effective_retry));
     }
 
     Ok((val.get("result").cloned().unwrap_or(val), http_version))
@@ -605,12 +687,20 @@ async fn open_attach(
         let codex_info = parsed
             .as_ref()
             .and_then(|v| extract_codex_error_info(v.get("error").unwrap_or(v)));
-        return Err(build_asb_error(
-            msg,
-            Some(status),
-            codex_info,
-            retry_after_ms,
-        ));
+        let effective_retry =
+            retry_after_ms.or_else(|| parsed.as_ref().and_then(extract_retry_after_ms_from_json));
+        let mut asb_err = build_asb_error(msg, Some(status), codex_info, effective_retry);
+        if asb_err.error_type.is_none() {
+            asb_err.error_type = parsed.as_ref().and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("type"))
+                    .or_else(|| v.get("type"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && *s != "error")
+                    .map(str::to_owned)
+            });
+        }
+        return Err(asb_err);
     }
 
     let ct = find_header(&resp.headers, "content-type")
@@ -665,7 +755,7 @@ async fn prewarm_aeon_child(
         "features": { "flags": { "apps": false } }
     });
     if let Some(win) = parsed.model_context_window {
-        cfg["model_context_window"] = json!(win.min(get_max_model_context_window(&parsed.model)));
+        cfg["model_context_window"] = json!(win);
     }
     req["config"] = cfg;
     if !parsed.dynamic_tools.is_empty() {
@@ -823,6 +913,81 @@ impl NdjsonStream {
     }
 }
 
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn abort(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+fn synthesize_estimated_usage(
+    parsed: &ParsedRequest,
+    prior_usage: Option<&AeonUsage>,
+    emitted_output_chars: usize,
+) -> Option<AeonUsage> {
+    let est_out = (emitted_output_chars.div_ceil(4) as u64).max(1);
+    let prior_in = prior_usage.map_or(0, |u| u.input_tokens);
+    let prior_out = prior_usage.map_or(0, |u| u.output_tokens);
+    let est_in = if prior_in > 0 {
+        (prior_in + prior_out + parsed.estimated_delta_tokens).max(parsed.estimated_prompt_tokens)
+    } else {
+        parsed.estimated_prompt_tokens
+    };
+    if est_in == 0 && est_out == 0 {
+        return None;
+    }
+    Some(AeonUsage {
+        input_tokens: est_in,
+        cached_input_tokens: 0,
+        cache_write_input_tokens: 0,
+        output_tokens: est_out,
+        reasoning_output_tokens: 0,
+        total_tokens: est_in + est_out,
+        estimated: true,
+    })
+}
+
+async fn ensure_usage_or_estimate(
+    latest_usage: &mut Option<AeonUsage>,
+    parsed: &ParsedRequest,
+    prior_usage: Option<&AeonUsage>,
+    emitted_output_chars: usize,
+    tx: &mpsc::Sender<AeonEvent>,
+) {
+    if latest_usage
+        .as_ref()
+        .is_none_or(|u| u.input_tokens == 0 && u.output_tokens == 0)
+        && let Some(est) = synthesize_estimated_usage(parsed, prior_usage, emitted_output_chars)
+    {
+        *latest_usage = Some(est.clone());
+        let _ = tx.send(AeonEvent::Usage(est)).await;
+    }
+}
+
+async fn interrupt_turn_best_effort(host: &HostClient, thread_id: &str, turn_id: &str) {
+    if thread_id.is_empty() || turn_id.is_empty() {
+        return;
+    }
+    let _ = tokio::time::timeout(
+        Duration::from_secs(3),
+        call_asb_unary(
+            host,
+            RPC_INTERRUPT_TURN,
+            json!({ "threadId": thread_id, "turnId": turn_id }),
+        ),
+    )
+    .await;
+}
+
 struct PumpOutcome {
     completed: bool,
     parked_for_tools: bool,
@@ -832,7 +997,7 @@ struct PumpOutcome {
 #[allow(clippy::too_many_arguments)]
 async fn pump_attach_stream(
     host: &HostClient,
-    session: &SessionManager,
+    session: &Arc<SessionManager>,
     account_id: &str,
     parsed: &ParsedRequest,
     attach_body: HostHttpBody,
@@ -844,6 +1009,8 @@ async fn pump_attach_stream(
     prior_usage: Option<&AeonUsage>,
     is_resumed_tool_turn: bool,
     allow_overflow_fallback: bool,
+    standby_prewarm: bool,
+    cancellation: &CallCancellation,
     tx: &mpsc::Sender<AeonEvent>,
 ) -> Result<PumpOutcome, AsbError> {
     let mut stream = NdjsonStream::new(attach_body);
@@ -851,6 +1018,7 @@ async fn pump_attach_stream(
     let mut rerouted_model: Option<String> = None;
     let completed = false;
     let mut parked_for_tools = false;
+    let mut client_cancelled = false;
     let mut emitted_final_output = false;
     let mut emitted_reasoning = false;
     let mut saw_step_progress = false;
@@ -859,19 +1027,73 @@ async fn pump_attach_stream(
     let mut seen_new_req_ids: HashSet<String> = HashSet::new();
     let mut settle_deadline: Option<Instant> = None;
     let mut reattached_once = false;
+    let mut standby_spawned = false;
+    let mut standby_guard = AbortOnDrop(None);
 
     loop {
+        if standby_prewarm
+            && !standby_spawned
+            && (emitted_final_output || emitted_reasoning)
+            && !parsed.config_fingerprint.is_empty()
+            && !session.has_standby_thread(account_id, &parsed.config_fingerprint)
+        {
+            standby_spawned = true;
+            let bg_host = host.clone();
+            let bg_session = Arc::clone(session);
+            let bg_account = account_id.to_owned();
+            let bg_parsed = parsed.clone();
+            standby_guard = AbortOnDrop(Some(tokio::spawn(async move {
+                if let Ok(Ok(pre)) = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    prewarm_with_403_fallback(&bg_host, &bg_session, &bg_account, &bg_parsed),
+                )
+                .await
+                {
+                    bg_session.put_standby_thread(
+                        &bg_account,
+                        &bg_parsed.config_fingerprint,
+                        pre.thread_id,
+                        pre.applied_service_tier,
+                    );
+                }
+            })));
+        }
+
         let next_env = if let Some(deadline) = settle_deadline {
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
-            match tokio::time::timeout(deadline - now, stream.next_envelope()).await {
-                Ok(res) => res?,
-                Err(_) => break,
+            tokio::select! {
+                biased;
+                () = cancellation.cancelled() => {
+                    client_cancelled = true;
+                    break;
+                }
+                () = tx.closed() => {
+                    client_cancelled = true;
+                    break;
+                }
+                res = tokio::time::timeout(deadline - now, stream.next_envelope()) => {
+                    match res {
+                        Ok(inner) => inner?,
+                        Err(_) => break,
+                    }
+                }
             }
         } else {
-            stream.next_envelope().await?
+            tokio::select! {
+                biased;
+                () = cancellation.cancelled() => {
+                    client_cancelled = true;
+                    break;
+                }
+                () = tx.closed() => {
+                    client_cancelled = true;
+                    break;
+                }
+                res = stream.next_envelope() => res?,
+            }
         };
 
         let Some(env) = next_env else {
@@ -1145,6 +1367,9 @@ async fn pump_attach_stream(
             {
                 emitted_final_output = true;
                 saw_step_progress = true;
+                if emitted_output_chars == 0 {
+                    emitted_output_chars += text.len();
+                }
                 let _ = tx
                     .send(AeonEvent::AgentMessageCompleted(text.to_owned()))
                     .await;
@@ -1279,6 +1504,16 @@ async fn pump_attach_stream(
                 return Err(asb_err);
             }
 
+            standby_guard.abort();
+            ensure_usage_or_estimate(
+                &mut latest_usage,
+                parsed,
+                prior_usage,
+                emitted_output_chars,
+                tx,
+            )
+            .await;
+
             let effective_model = rerouted_model.unwrap_or_else(|| parsed.model.clone());
             let _ = tx
                 .send(AeonEvent::TurnCompleted {
@@ -1301,37 +1536,27 @@ async fn pump_attach_stream(
         }
     }
 
+    standby_guard.abort();
     stream.close().await;
 
+    if client_cancelled {
+        return Ok(PumpOutcome {
+            completed: false,
+            parked_for_tools: false,
+            context_overflow_recoverable: false,
+        });
+    }
+
     if parked_for_tools && !collected_tool_calls.is_empty() && !completed {
-        // 挂起等待客户端工具结果：若 ASB 尚未推送 usage，按原插件估算保守值
-        if latest_usage
-            .as_ref()
-            .is_none_or(|u| u.input_tokens == 0 && u.output_tokens == 0)
-        {
-            let est_out = (emitted_output_chars.div_ceil(4) as u64).max(1);
-            let prior_in = prior_usage.map_or(0, |u| u.input_tokens);
-            let prior_out = prior_usage.map_or(0, |u| u.output_tokens);
-            let est_in = if prior_in > 0 {
-                (prior_in + prior_out + parsed.estimated_delta_tokens)
-                    .max(parsed.estimated_prompt_tokens)
-            } else {
-                parsed.estimated_prompt_tokens
-            };
-            if est_in > 0 || est_out > 0 {
-                let est = AeonUsage {
-                    input_tokens: est_in,
-                    cached_input_tokens: 0,
-                    cache_write_input_tokens: 0,
-                    output_tokens: est_out,
-                    reasoning_output_tokens: 0,
-                    total_tokens: est_in + est_out,
-                    estimated: true,
-                };
-                latest_usage = Some(est.clone());
-                let _ = tx.send(AeonEvent::Usage(est)).await;
-            }
-        }
+        // 挂起等待客户端工具结果：若 ASB 尚未推送 usage，按保守估算兜底
+        ensure_usage_or_estimate(
+            &mut latest_usage,
+            parsed,
+            prior_usage,
+            emitted_output_chars,
+            tx,
+        )
+        .await;
 
         let effective_model = rerouted_model.unwrap_or_else(|| parsed.model.clone());
         let pending_entries: Vec<PendingCallEntry> = collected_tool_calls
@@ -1399,6 +1624,14 @@ async fn pump_attach_stream(
                 context_window_exceeded: false,
             });
         }
+        ensure_usage_or_estimate(
+            &mut latest_usage,
+            parsed,
+            prior_usage,
+            emitted_output_chars,
+            tx,
+        )
+        .await;
         let effective_model = rerouted_model.unwrap_or_else(|| parsed.model.clone());
         let _ = tx
             .send(AeonEvent::TurnCompleted {
@@ -1434,27 +1667,42 @@ pub struct ContinuationPayload {
 }
 
 /// 执行完整 Aeon 推理轮次，实时通过 `tx` 发出 `AeonEvent`
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_aeon_turn(
     host: HostClient,
-    session: std::sync::Arc<SessionManager>,
+    session: Arc<SessionManager>,
     account_id: String,
     parsed: ParsedRequest,
     continuation: Option<ContinuationPayload>,
+    standby_prewarm: bool,
+    cancellation: CallCancellation,
     tx: mpsc::Sender<AeonEvent>,
 ) {
-    if let Err(err) =
-        run_aeon_turn_inner(&host, &session, &account_id, &parsed, continuation, &tx).await
+    if let Err(err) = run_aeon_turn_inner(
+        &host,
+        &session,
+        &account_id,
+        &parsed,
+        continuation,
+        standby_prewarm,
+        &cancellation,
+        &tx,
+    )
+    .await
     {
         let _ = tx.send(AeonEvent::Failed(err)).await;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_aeon_turn_inner(
     host: &HostClient,
-    session: &SessionManager,
+    session: &Arc<SessionManager>,
     account_id: &str,
     parsed: &ParsedRequest,
     continuation: Option<ContinuationPayload>,
+    standby_prewarm: bool,
+    cancellation: &CallCancellation,
     tx: &mpsc::Sender<AeonEvent>,
 ) -> Result<(), AsbError> {
     if parsed.input_items.is_empty() && parsed.tool_results.is_empty() {
@@ -1565,7 +1813,7 @@ async fn run_aeon_turn_inner(
                 } else {
                     &parsed.tool_meta_map
                 };
-                pump_attach_stream(
+                let pump_res = pump_attach_stream(
                     host,
                     session,
                     account_id,
@@ -1579,9 +1827,21 @@ async fn run_aeon_turn_inner(
                     pending.last_usage.as_ref(),
                     true,
                     can_fallback,
+                    standby_prewarm,
+                    cancellation,
                     tx,
                 )
-                .await
+                .await;
+                let cancelled = cancellation.is_cancelled() || tx.is_closed();
+                if cancelled
+                    && !matches!(
+                        &pump_res,
+                        Ok(outcome) if outcome.completed || outcome.parked_for_tools
+                    )
+                {
+                    interrupt_turn_best_effort(host, &thread_id, &turn_id).await;
+                }
+                pump_res
             }
             .await;
 
@@ -1637,6 +1897,8 @@ async fn run_aeon_turn_inner(
             conv.last_usage.as_ref(),
             true,
             true,
+            standby_prewarm,
+            cancellation,
             tx,
         )
         .await
@@ -1694,6 +1956,8 @@ async fn run_aeon_turn_inner(
                 cont.last_usage.as_ref(),
                 true,
                 false,
+                standby_prewarm,
+                cancellation,
                 tx,
             )
             .await
@@ -1705,7 +1969,33 @@ async fn run_aeon_turn_inner(
         }
     }
 
-    // 2c. 全新 Prewarm → Attach → AddUserMessage
+    // 2c. 优先命中 Standby 预热线程（跳过一次 Prewarm 往返）；未命中或失效时回退全新 Prewarm
+    if let Some(st) = session.take_standby_thread(account_id, &parsed.config_fingerprint) {
+        match run_single_turn_on_thread(
+            host,
+            session,
+            account_id,
+            parsed,
+            &st.thread_id,
+            st.applied_service_tier,
+            &parsed.input_items,
+            false,
+            None,
+            true,
+            false,
+            standby_prewarm,
+            cancellation,
+            tx,
+        )
+        .await
+        {
+            Ok(outcome) if !outcome.context_overflow_recoverable => return Ok(()),
+            Err(e) if matches!(e.http_status, Some(401 | 429)) => return Err(e),
+            _ => {}
+        }
+    }
+
+    // 2d. 全新 Prewarm → Attach → AddUserMessage
     let pre = prewarm_with_403_fallback(host, session, account_id, parsed).await?;
     let outcome = run_single_turn_on_thread(
         host,
@@ -1719,6 +2009,8 @@ async fn run_aeon_turn_inner(
         None,
         false,
         false,
+        standby_prewarm,
+        cancellation,
         tx,
     )
     .await;
@@ -1741,6 +2033,8 @@ async fn run_aeon_turn_inner(
                 None,
                 false,
                 false,
+                standby_prewarm,
+                cancellation,
                 tx,
             )
             .await?;
@@ -1753,7 +2047,7 @@ async fn run_aeon_turn_inner(
 #[allow(clippy::too_many_arguments)]
 async fn run_single_turn_on_thread(
     host: &HostClient,
-    session: &SessionManager,
+    session: &Arc<SessionManager>,
     account_id: &str,
     parsed: &ParsedRequest,
     thread_id: &str,
@@ -1763,9 +2057,23 @@ async fn run_single_turn_on_thread(
     prior_usage: Option<&AeonUsage>,
     allow_pre_admit_fallback: bool,
     allow_overflow_fallback: bool,
+    standby_prewarm: bool,
+    cancellation: &CallCancellation,
     tx: &mpsc::Sender<AeonEvent>,
 ) -> Result<PumpOutcome, AsbError> {
-    let (mut attach_body, http_ver) = open_attach(host, thread_id).await?;
+    let (mut attach_body, http_ver) = match open_attach(host, thread_id).await {
+        Ok(v) => v,
+        Err(err) => {
+            if allow_pre_admit_fallback && !matches!(err.http_status, Some(400 | 401 | 429)) {
+                return Ok(PumpOutcome {
+                    completed: false,
+                    parked_for_tools: false,
+                    context_overflow_recoverable: true,
+                });
+            }
+            return Err(err);
+        }
+    };
     let mut add_req = json!({
         "threadId": thread_id,
         "clientUserMessageId": random_uuid_v4(),
@@ -1831,24 +2139,21 @@ async fn run_single_turn_on_thread(
         prior_usage,
         false,
         allow_overflow_fallback,
+        standby_prewarm,
+        cancellation,
         tx,
     )
     .await;
 
-    // 仅当客户端提前取消（流关闭且 turn 既未完成也未因工具调用挂起）时，尽力中断云端 turn
-    let should_interrupt = tx.is_closed()
+    // 仅当客户端提前取消（调用被取消或流关闭，且 turn 既未完成也未因工具调用挂起）时，尽力中断云端 turn
+    let should_interrupt = (cancellation.is_cancelled() || tx.is_closed())
         && !turn_id.is_empty()
         && !matches!(
             &res,
             Ok(outcome) if outcome.completed || outcome.parked_for_tools
         );
     if should_interrupt {
-        let _ = call_asb_unary(
-            host,
-            RPC_INTERRUPT_TURN,
-            json!({ "threadId": thread_id, "turnId": turn_id }),
-        )
-        .await;
+        interrupt_turn_best_effort(host, thread_id, &turn_id).await;
     }
 
     res
@@ -1860,7 +2165,22 @@ async fn run_single_turn_on_thread(
 pub struct ProbeModelInfo {
     pub id: String,
     pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_context_window: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    pub default_effort: String,
     pub efforts: Vec<String>,
+    pub image_input: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeAccountResult {
+    pub latency_ms: u64,
+    pub models: Vec<ProbeModelInfo>,
 }
 
 pub async fn probe_account_models(
@@ -1869,7 +2189,8 @@ pub async fn probe_account_models(
     credential_revision: u64,
     access_token: &str,
     upstream_account_id: Option<&str>,
-) -> Result<Vec<ProbeModelInfo>, String> {
+) -> Result<ProbeAccountResult, String> {
+    let started = Instant::now();
     let mut headers = asb_extra_headers("application/json");
     headers.push((
         "authorization".to_owned(),
@@ -1885,7 +2206,7 @@ pub async fn probe_account_models(
     }
     let body = serde_json::to_vec(&json!({
         "method": RPC_LIST_MODELS,
-        "request": { "includeHidden": false },
+        "request": { "limit": 100 },
     }))
     .map_err(|e| format!("编码请求失败: {e}"))?;
 
@@ -1911,6 +2232,7 @@ pub async fn probe_account_models(
         .collect(2 * 1024 * 1024)
         .await
         .map_err(|e| format!("读取响应失败: {}", e.message))?;
+    let latency_ms = started.elapsed().as_millis() as u64;
 
     if !(200..300).contains(&status) {
         let snippet: String = String::from_utf8_lossy(&bytes).chars().take(240).collect();
@@ -1918,18 +2240,52 @@ pub async fn probe_account_models(
     }
 
     let val: Value = serde_json::from_slice(&bytes).map_err(|e| format!("解析 JSON 失败: {e}"))?;
+    if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
+        let msg = err_obj
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("ASB RPC 返回错误");
+        let code = err_obj
+            .get("code")
+            .and_then(|c| {
+                c.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| json_as_i64(c).map(|n| n.to_string()))
+            })
+            .unwrap_or_default();
+        return Err(if code.is_empty() {
+            format!("上游 RPC 错误: {msg}")
+        } else {
+            format!("上游 RPC 错误 ({code}): {msg}")
+        });
+    }
+
+    // ASB DiscoveryService/ListModels 真实 Proto3 JSON 结构为 result.data.values[]，同时兼容裸数组格式
     let data = val
         .get("result")
         .and_then(|r| r.get("data"))
-        .and_then(Value::as_array)
-        .or_else(|| val.get("data").and_then(Value::as_array))
-        .ok_or_else(|| "上游未返回模型列表".to_owned())?;
+        .and_then(|d| {
+            d.get("values")
+                .and_then(Value::as_array)
+                .or_else(|| d.as_array())
+        })
+        .or_else(|| {
+            val.get("data").and_then(|d| {
+                d.get("values")
+                    .and_then(Value::as_array)
+                    .or_else(|| d.as_array())
+            })
+        })
+        .ok_or_else(|| "上游未返回模型列表（缺少 data.values）".to_owned())?;
 
     let mut models = Vec::new();
     for item in data {
+        if item.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
         let id = item
-            .get("model")
-            .or_else(|| item.get("id"))
+            .get("id")
+            .or_else(|| item.get("model"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim()
@@ -1940,28 +2296,74 @@ pub async fn probe_account_models(
         let display_name = item
             .get("displayName")
             .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
             .unwrap_or(&id)
             .to_owned();
-        let efforts = item
-            .get("supportedReasoningEfforts")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|e| {
-                        e.get("reasoningEffort")
-                            .or_else(|| e.get("effort"))
-                            .and_then(Value::as_str)
-                            .or_else(|| e.as_str())
-                            .map(str::to_owned)
-                    })
-                    .collect()
+        let efforts_arr = item.get("supportedReasoningEfforts").and_then(|v| {
+            v.get("values")
+                .and_then(Value::as_array)
+                .or_else(|| v.as_array())
+        });
+        let mut efforts = Vec::new();
+        if let Some(arr) = efforts_arr {
+            for e in arr {
+                let raw = e
+                    .get("reasoningEffort")
+                    .or_else(|| e.get("effort"))
+                    .and_then(Value::as_str)
+                    .or_else(|| e.as_str());
+                let norm = normalize_effort(raw, "");
+                if !norm.is_empty() && !efforts.iter().any(|x| x == norm) {
+                    efforts.push(norm.to_owned());
+                }
+            }
+        }
+        let default_effort = normalize_effort(
+            item.get("defaultReasoningEffort").and_then(Value::as_str),
+            efforts.first().map_or("medium", |s| match s.as_str() {
+                "low" => "low",
+                "high" => "high",
+                "xhigh" => "xhigh",
+                "max" => "max",
+                _ => "medium",
+            }),
+        )
+        .to_owned();
+        let context_window = item
+            .get("contextWindow")
+            .and_then(json_as_u64)
+            .filter(|&v| v > 0);
+        let max_context_window = item
+            .get("maxContextWindow")
+            .and_then(json_as_u64)
+            .filter(|&v| v > 0);
+        let max_output_tokens = item
+            .get("maxOutputTokens")
+            .and_then(json_as_u64)
+            .filter(|&v| v > 0);
+        let image_input = item
+            .get("inputModalities")
+            .and_then(|v| {
+                v.get("values")
+                    .and_then(Value::as_array)
+                    .or_else(|| v.as_array())
             })
-            .unwrap_or_default();
+            .is_none_or(|arr| {
+                arr.iter().any(|m| {
+                    m.as_str()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains("image"))
+                })
+            });
         models.push(ProbeModelInfo {
             id,
             display_name,
+            context_window,
+            max_context_window,
+            max_output_tokens,
+            default_effort,
             efforts,
+            image_input,
         });
     }
-    Ok(models)
+    Ok(ProbeAccountResult { latency_ms, models })
 }

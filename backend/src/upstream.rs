@@ -30,9 +30,7 @@ use crate::aeon::{AeonEvent, ContinuationPayload, execute_aeon_turn, random_hex}
 use crate::config::PluginConfig;
 use crate::groups::resolve_group_accounts;
 use crate::host;
-use crate::models::{
-    ADAPTER_ID, ASB_BASE_URL, ASB_GRPC_PATH, DEFAULT_MODELS, clamp_effort_for_model,
-};
+use crate::models::{ADAPTER_ID, ASB_BASE_URL, ASB_GRPC_PATH, clamp_effort_for_model};
 use crate::session::{AeonUsage, SessionManager};
 use crate::translator::{
     ParsedRequest, RequestDefaults, ResolvedToolCall, compute_completed_thread_hash,
@@ -112,9 +110,10 @@ pub async fn register_upstream_adapter(
         }));
     }
 
-    let models: Vec<String> = DEFAULT_MODELS
+    let effective_models = runtime.config.effective_models();
+    let models: Vec<String> = effective_models
         .iter()
-        .map(|m| runtime.config.public_model_id(m.id))
+        .map(|m| runtime.config.public_model_id(&m.id))
         .collect();
     let declaration = UpstreamAdapterDeclaration {
         id: ADAPTER_ID.to_owned(),
@@ -151,10 +150,12 @@ pub async fn register_model_catalog(
 
     let max_ctx_enabled = runtime.config.max_context_window;
     let has_prefix = !runtime.config.model_prefix.is_empty();
-    let models = DEFAULT_MODELS
-        .iter()
+    let models = runtime
+        .config
+        .effective_models()
+        .into_iter()
         .map(|spec| AdaptedModel {
-            id: runtime.config.public_model_id(spec.id),
+            id: runtime.config.public_model_id(&spec.id),
             adapter_id: ADAPTER_ID.to_owned(),
             features: vec![
                 RequestFeature::Tools,
@@ -167,11 +168,11 @@ pub async fn register_model_catalog(
                 display_name: Some(if has_prefix {
                     format!("Aeon · {}", spec.display_name)
                 } else {
-                    spec.display_name.to_owned()
+                    spec.display_name
                 }),
                 description: Some("Codex Cloud Aeon 上游适配模型".to_owned()),
-                default_reasoning_effort: Some(spec.default_effort.to_owned()),
-                supported_reasoning_efforts: spec.efforts.iter().map(|e| (*e).to_owned()).collect(),
+                default_reasoning_effort: Some(spec.default_effort),
+                supported_reasoning_efforts: spec.efforts,
                 reasoning_summary: true,
                 context_window_tokens: Some(if max_ctx_enabled {
                     spec.max_context_window
@@ -219,6 +220,7 @@ pub async fn execute_upstream_adapter(
         req.upstream_model.clone()
     };
 
+    let effective_spec = runtime.config.find_effective_model(&canonical_model);
     let defaults = RequestDefaults {
         model: canonical_model.clone(),
         model_prefix: runtime.config.model_prefix.clone(),
@@ -227,6 +229,8 @@ pub async fn execute_upstream_adapter(
         host_fast_mode: Some(req.fast_mode.clone()),
         max_context_window: runtime.config.max_context_window,
         observed_context_window: runtime.session.observed_context_window(&canonical_model),
+        model_context_window_tokens: effective_spec.as_ref().map(|m| m.context_window),
+        model_max_context_window_tokens: effective_spec.as_ref().map(|m| m.max_context_window),
     };
 
     let parsed = parse_responses_request(&body_json, &defaults)
@@ -242,15 +246,28 @@ pub async fn execute_upstream_adapter(
     let session = Arc::clone(&runtime.session);
     let account_id = req.account_id.clone();
     let parsed_for_task = parsed.clone();
+    let standby_prewarm = runtime.config.standby_prewarm;
+    let aeon_cancel = call.cancellation.clone();
 
     tokio::spawn(async move {
-        execute_aeon_turn(host, session, account_id, parsed_for_task, continuation, tx).await;
+        execute_aeon_turn(
+            host,
+            session,
+            account_id,
+            parsed_for_task,
+            continuation,
+            standby_prewarm,
+            aeon_cancel,
+            tx,
+        )
+        .await;
     });
 
     let (sender, stream) = ResponseStream::channel(NonZeroUsize::new(32).expect("non-zero"));
     let session_for_save = Arc::clone(&runtime.session);
     let account_id_for_save = req.account_id;
     let model_prefix_for_emit = runtime.config.model_prefix.clone();
+    let emitter_cancel = call.cancellation;
 
     tokio::spawn(async move {
         let mut emitter = ResponsesStreamEmitter::new(
@@ -261,9 +278,18 @@ pub async fn execute_upstream_adapter(
             session_for_save,
             account_id_for_save,
         );
-        while let Some(ev) = rx.recv().await {
-            if !emitter.handle_event(ev).await {
-                break;
+        loop {
+            tokio::select! {
+                biased;
+                () = emitter_cancel.cancelled() => break,
+                ev = rx.recv() => {
+                    let Some(ev) = ev else {
+                        break;
+                    };
+                    if !emitter.handle_event(ev).await {
+                        break;
+                    }
+                }
             }
         }
     });

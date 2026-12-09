@@ -5,10 +5,14 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::models::{normalize_effort, normalize_service_tier, strip_configured_prefix};
+use crate::models::{
+    AeonModelEntry, CustomAeonModel, merge_model_catalog, normalize_effort, normalize_service_tier,
+    strip_configured_prefix,
+};
 
 pub const DEFAULT_MODEL_PREFIX: &str = "aeon/";
 const MAX_MODEL_PREFIX_CHARS: usize = 64;
+const MAX_EXTRA_MODELS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +29,10 @@ pub struct PluginConfig {
     pub max_context_window: bool,
     #[serde(default = "default_true")]
     pub auto_sync_groups: bool,
+    #[serde(default)]
+    pub standby_prewarm: bool,
+    #[serde(default)]
+    pub extra_models: Vec<CustomAeonModel>,
     #[serde(default)]
     pub sync_generation: u64,
 }
@@ -50,6 +58,8 @@ impl Default for PluginConfig {
             default_service_tier: String::new(),
             max_context_window: true,
             auto_sync_groups: true,
+            standby_prewarm: false,
+            extra_models: Vec::new(),
             sync_generation: 0,
         }
     }
@@ -87,6 +97,40 @@ impl PluginConfig {
         self.default_service_tier = normalize_service_tier(Some(&self.default_service_tier))
             .unwrap_or("")
             .to_owned();
+        let mut seen_models = BTreeSet::new();
+        self.extra_models = self
+            .extra_models
+            .iter()
+            .filter_map(|m| {
+                let mut item = m.normalized()?;
+                let stripped = self.strip_model_prefix(&item.id).to_owned();
+                if stripped.is_empty() {
+                    return None;
+                }
+                item.id = stripped;
+                let key = item.id.to_ascii_lowercase();
+                if !seen_models.insert(key) {
+                    return None;
+                }
+                Some(item)
+            })
+            .take(MAX_EXTRA_MODELS)
+            .collect();
+    }
+
+    /// 返回内置 8 个 Aeon 模型与自定义 `extraModels` 合并后的生效模型清单
+    #[must_use]
+    pub fn effective_models(&self) -> Vec<AeonModelEntry> {
+        merge_model_catalog(&self.extra_models)
+    }
+
+    /// 按去前缀后的上游模型 ID 查找生效模型元数据
+    #[must_use]
+    pub fn find_effective_model(&self, base_id: &str) -> Option<AeonModelEntry> {
+        let clean = self.strip_model_prefix(base_id);
+        self.effective_models()
+            .into_iter()
+            .find(|m| m.id.eq_ignore_ascii_case(clean))
     }
 
     /// 构造对外发布到 CPR 的公开模型名（例如 `aeon/gpt-6.2-sol`）

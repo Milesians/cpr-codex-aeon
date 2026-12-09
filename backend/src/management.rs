@@ -2,27 +2,29 @@
 
 use std::sync::Arc;
 
+use futures::stream::{self, StreamExt};
 use gateway_plugin_sdk::{
     PluginFault,
     call::management::{
         ManagementPage, ManagementRegistration, ManagementRequest, ManagementResource,
         ManagementResponse, ManagementRoute,
     },
-    client::{TypedCall, TypedReply},
+    client::{HostClient, TypedCall, TypedReply},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::admin;
-use crate::aeon::probe_account_models;
+use crate::aeon::{ProbeAccountResult, probe_account_models};
 use crate::config::PluginConfig;
 use crate::groups::resolve_group_accounts;
 use crate::host;
 use crate::maintenance;
-use crate::models::DEFAULT_MODELS;
+use crate::models::CustomAeonModel;
 use crate::upstream::AeonRuntime;
 
 const MAX_BODY_BYTES: usize = 256 * 1024;
+const PROBE_ALL_CONCURRENCY: usize = 3;
 
 pub type Reply = TypedReply<ManagementResponse>;
 
@@ -46,6 +48,7 @@ pub fn registration() -> ManagementRegistration {
             route("POST", "api/config"),
             route("POST", "api/sync"),
             route("POST", "api/probe"),
+            route("POST", "api/probe-all"),
         ],
         resources: ["web/index.html", "web/app.js", "web/app.css"]
             .into_iter()
@@ -109,6 +112,10 @@ struct UpdateConfigInput {
     max_context_window: Option<bool>,
     #[serde(default)]
     auto_sync_groups: Option<bool>,
+    #[serde(default)]
+    standby_prewarm: Option<bool>,
+    #[serde(default)]
+    extra_models: Option<Vec<CustomAeonModel>>,
 }
 
 #[derive(Deserialize)]
@@ -130,6 +137,7 @@ pub async fn handle(
         ("POST", "api/config") => handle_update_config(runtime, &call).await,
         ("POST", "api/sync") => handle_sync_now(runtime, &call).await,
         ("POST", "api/probe") => handle_probe(runtime, &call).await,
+        ("POST", "api/probe-all") => handle_probe_all(runtime, &call).await,
         _ => err_reply(404, "未找到管理接口"),
     }
 }
@@ -168,11 +176,13 @@ async fn handle_status(
 
     let needs_resync = resolution.active_account_ids != registered_ids;
     let published = !registered_ids.is_empty();
-    let models_view: Vec<Value> = DEFAULT_MODELS
-        .iter()
+    let models_view: Vec<Value> = runtime
+        .config
+        .effective_models()
+        .into_iter()
         .map(|spec| {
             json!({
-                "id": runtime.config.public_model_id(spec.id),
+                "id": runtime.config.public_model_id(&spec.id),
                 "upstreamId": spec.id,
                 "displayName": spec.display_name,
                 "contextWindow": spec.context_window,
@@ -181,6 +191,7 @@ async fn handle_status(
                 "defaultEffort": spec.default_effort,
                 "efforts": spec.efforts,
                 "imageInput": spec.image_input,
+                "isCustom": spec.is_custom,
             })
         })
         .collect();
@@ -225,6 +236,12 @@ async fn handle_update_config(
         auto_sync_groups: input
             .auto_sync_groups
             .unwrap_or(runtime.config.auto_sync_groups),
+        standby_prewarm: input
+            .standby_prewarm
+            .unwrap_or(runtime.config.standby_prewarm),
+        extra_models: input
+            .extra_models
+            .unwrap_or_else(|| runtime.config.extra_models.clone()),
         sync_generation: runtime.config.sync_generation.saturating_add(1),
     };
     next.normalize();
@@ -265,6 +282,36 @@ async fn handle_sync_now(
     }
 }
 
+async fn probe_single_account(
+    host_client: &HostClient,
+    account_id: &str,
+) -> Result<ProbeAccountResult, String> {
+    let cred = host::account_credential(host_client, account_id)
+        .await
+        .map_err(|e| format!("读取账号凭据失败: {}", e.message))?;
+    if cred.facts.authentication_kind != "oauth" {
+        return Err("仅支持 OpenAI OAuth 账号".to_owned());
+    }
+    let access_token = cred
+        .facts
+        .material
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if access_token.is_empty() {
+        return Err("账号缺少有效 access_token".to_owned());
+    }
+    probe_account_models(
+        host_client,
+        account_id,
+        cred.credential_revision,
+        access_token,
+        cred.facts.upstream_account_id.as_deref(),
+    )
+    .await
+}
+
 async fn handle_probe(
     runtime: &Arc<AeonRuntime>,
     call: &TypedCall<ManagementRequest>,
@@ -288,36 +335,66 @@ async fn handle_probe(
         return err_reply(400, "该账号未在已开启的分组中或不可用");
     }
 
-    let cred = host::account_credential(&call.host, account_id).await?;
-    if cred.facts.authentication_kind != "oauth" {
-        return err_reply(400, "仅支持 OpenAI OAuth 账号");
-    }
-    let access_token = cred
-        .facts
-        .material
-        .get("access_token")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    if access_token.is_empty() {
-        return err_reply(400, "账号缺少有效 access_token");
-    }
-
-    match probe_account_models(
-        &call.host,
-        account_id,
-        cred.credential_revision,
-        access_token,
-        cred.facts.upstream_account_id.as_deref(),
-    )
-    .await
-    {
-        Ok(models) => ok_reply(json!({
+    match probe_single_account(&call.host, account_id).await {
+        Ok(res) => ok_reply(json!({
             "ok": true,
             "accountId": account_id,
-            "modelCount": models.len(),
-            "models": models,
+            "latencyMs": res.latency_ms,
+            "modelCount": res.models.len(),
+            "models": res.models,
         })),
         Err(err) => err_reply(502, err),
     }
+}
+
+async fn handle_probe_all(
+    runtime: &Arc<AeonRuntime>,
+    call: &TypedCall<ManagementRequest>,
+) -> Result<Reply, PluginFault> {
+    let resolution = resolve_group_accounts(&call.host, &runtime.config.group_ids).await?;
+    let account_ids = resolution.active_account_ids;
+    if account_ids.is_empty() {
+        return ok_reply(json!({
+            "total": 0,
+            "okCount": 0,
+            "failedCount": 0,
+            "results": [],
+        }));
+    }
+
+    let host_client = call.host.clone();
+    let results: Vec<Value> = stream::iter(account_ids.into_iter().map(|account_id| {
+        let hc = host_client.clone();
+        async move {
+            match probe_single_account(&hc, &account_id).await {
+                Ok(res) => json!({
+                    "accountId": account_id,
+                    "ok": true,
+                    "latencyMs": res.latency_ms,
+                    "modelCount": res.models.len(),
+                    "models": res.models,
+                }),
+                Err(err) => json!({
+                    "accountId": account_id,
+                    "ok": false,
+                    "error": err,
+                }),
+            }
+        }
+    }))
+    .buffer_unordered(PROBE_ALL_CONCURRENCY)
+    .collect()
+    .await;
+
+    let ok_count = results
+        .iter()
+        .filter(|r| r.get("ok").and_then(Value::as_bool) == Some(true))
+        .count();
+    let total = results.len();
+    ok_reply(json!({
+        "total": total,
+        "okCount": ok_count,
+        "failedCount": total.saturating_sub(ok_count),
+        "results": results,
+    }))
 }

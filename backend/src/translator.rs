@@ -38,6 +38,8 @@ pub struct RequestDefaults {
     pub host_fast_mode: Option<String>,
     pub max_context_window: bool,
     pub observed_context_window: Option<u64>,
+    pub model_context_window_tokens: Option<u64>,
+    pub model_max_context_window_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -880,6 +882,7 @@ fn resolve_output_schema(body: &Value) -> (Option<Value>, Option<String>) {
 fn compute_history_char_budget(
     model: &str,
     effective_ctx: u64,
+    model_ctx_fallback: Option<u64>,
     base_instructions: Option<&str>,
     developer_instructions: Option<&str>,
     dynamic_tools: &[Value],
@@ -887,7 +890,8 @@ fn compute_history_char_budget(
     let ctx = if effective_ctx > 0 {
         effective_ctx as usize
     } else {
-        ((get_model_context_window(model) as f64) * 0.95) as usize
+        let base_cw = model_ctx_fallback.unwrap_or_else(|| get_model_context_window(model));
+        ((base_cw as f64) * 0.95) as usize
     };
     let tools_chars = if dynamic_tools.is_empty() {
         0
@@ -1102,76 +1106,6 @@ fn estimate_items_chars(items: &[Value]) -> usize {
         .sum()
 }
 
-/// 仅扫描 Responses 或 Chat Completions 请求尾部的工具结果 `call_id` / `tool_call_id`
-/// 供 `request` 中间件无副作用记录调度亲和提示
-#[must_use]
-pub fn extract_trailing_tool_call_ids(body: &[u8]) -> Vec<String> {
-    let Ok(val) = serde_json::from_slice::<Value>(body) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-
-    // 1. OpenAI Responses 格式: input[]
-    if let Some(Value::Array(input)) = val.get("input") {
-        let mut idx = input.len();
-        while idx > 0 {
-            idx -= 1;
-            let Some(obj) = input[idx].as_object() else {
-                break;
-            };
-            let ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
-            if matches!(ty, "function_call_output" | "custom_tool_call_output") {
-                if let Some(cid) = obj.get("call_id").and_then(Value::as_str)
-                    && !cid.is_empty()
-                {
-                    out.push(cid.to_owned());
-                }
-                continue;
-            }
-            if matches!(ty, "reasoning" | "item_reference") {
-                continue;
-            }
-            let role = obj.get("role").and_then(Value::as_str).unwrap_or("");
-            if out.is_empty()
-                && matches!(role, "user" | "developer")
-                && (ty.is_empty() || ty == "message")
-            {
-                continue;
-            }
-            break;
-        }
-        out.reverse();
-        return out;
-    }
-
-    // 2. OpenAI Chat Completions 格式: messages[]
-    if let Some(Value::Array(messages)) = val.get("messages") {
-        let mut idx = messages.len();
-        while idx > 0 {
-            idx -= 1;
-            let Some(obj) = messages[idx].as_object() else {
-                break;
-            };
-            let role = obj.get("role").and_then(Value::as_str).unwrap_or("");
-            if role == "tool" {
-                if let Some(cid) = obj.get("tool_call_id").and_then(Value::as_str)
-                    && !cid.is_empty()
-                {
-                    out.push(cid.to_owned());
-                }
-                continue;
-            }
-            if out.is_empty() && matches!(role, "user" | "developer") {
-                continue;
-            }
-            break;
-        }
-        out.reverse();
-    }
-
-    out
-}
-
 /// 解析 OpenAI Responses JSON 请求正文为 Aeon 执行输入
 pub fn parse_responses_request(
     body: &Value,
@@ -1210,7 +1144,11 @@ pub fn parse_responses_request(
     };
 
     let model_context_window = if defaults.max_context_window {
-        Some(get_max_model_context_window(&model))
+        Some(
+            defaults
+                .model_max_context_window_tokens
+                .unwrap_or_else(|| get_max_model_context_window(&model)),
+        )
     } else {
         None
     };
@@ -1564,6 +1502,7 @@ pub fn parse_responses_request(
     let history_max_chars = compute_history_char_budget(
         &model,
         effective_ctx,
+        defaults.model_context_window_tokens,
         base_instructions.as_deref(),
         developer_instructions.as_deref(),
         &dynamic_tools,
@@ -1674,6 +1613,8 @@ mod tests {
             host_fast_mode: Some("enabled".into()),
             max_context_window: true,
             observed_context_window: None,
+            model_context_window_tokens: None,
+            model_max_context_window_tokens: None,
         };
         let parsed = parse_responses_request(&body, &defaults).unwrap();
         assert_eq!(parsed.model, "gpt-6.2-sol");
@@ -1700,36 +1641,5 @@ mod tests {
         assert_eq!(resolved.name, "apply_patch");
         assert_eq!(resolved.kind, "custom");
         assert_eq!(resolved.custom_input, "*** Begin Patch");
-    }
-
-    #[test]
-    fn extracts_trailing_call_ids_from_responses_and_chat() {
-        let resp_body = serde_json::to_vec(&json!({
-            "model": "gpt-6.2-sol",
-            "input": [
-                { "role": "user", "content": "hi" },
-                { "type": "function_call_output", "call_id": "call_a", "output": "1" },
-                { "type": "function_call_output", "call_id": "call_b", "output": "2" },
-                { "role": "user", "content": "note" }
-            ]
-        }))
-        .unwrap();
-        assert_eq!(
-            extract_trailing_tool_call_ids(&resp_body),
-            vec!["call_a".to_owned(), "call_b".to_owned()]
-        );
-
-        let chat_body = serde_json::to_vec(&json!({
-            "model": "gpt-6.2-sol",
-            "messages": [
-                { "role": "user", "content": "hi" },
-                { "role": "tool", "tool_call_id": "call_x", "content": "ok" }
-            ]
-        }))
-        .unwrap();
-        assert_eq!(
-            extract_trailing_tool_call_ids(&chat_body),
-            vec!["call_x".to_owned()]
-        );
     }
 }

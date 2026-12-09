@@ -1,4 +1,4 @@
-//! 进程内会话管理：工具调用挂起线程、多轮对话线程复用、403 降级标记与调度亲和提示
+//! 进程内会话管理：工具调用挂起线程、多轮对话线程复用、Standby 预热池与 403 降级标记
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 
 const PENDING_TTL: Duration = Duration::from_secs(10 * 60);
 const CONV_TTL: Duration = Duration::from_secs(15 * 60);
-const HINT_TTL: Duration = Duration::from_secs(60);
+const STANDBY_TTL: Duration = Duration::from_secs(4 * 60);
 const MAX_CONV_THREADS: usize = 200;
-const MAX_REQUEST_HINTS: usize = 512;
+const MAX_STANDBY_THREADS: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolMeta {
@@ -67,9 +67,11 @@ pub struct ConvThreadEntry {
 }
 
 #[derive(Debug, Clone)]
-struct RequestAccountHint {
-    account_id: String,
-    created_at: Instant,
+pub struct StandbyThread {
+    pub account_id: String,
+    pub thread_id: String,
+    pub applied_service_tier: Option<String>,
+    pub created_at: Instant,
 }
 
 #[derive(Default)]
@@ -78,14 +80,10 @@ struct Inner {
     pending_turns: HashMap<String, PendingTurn>,
     /// `account_id\0call_id -> thread_id`
     pending_by_account_call: HashMap<String, String>,
-    /// `call_id -> account_id`（用于 `request` 中间件与 `scheduler` 跨轮精准选回原账号）
-    call_id_to_account: HashMap<String, (String, Instant)>,
     /// `account_id\0prefix_hash -> ConvThreadEntry`
     conv_threads: HashMap<String, ConvThreadEntry>,
-    /// `prefix_hash -> account_id`（用于无状态多轮请求尽量亲和到同一账号）
-    prefix_to_account: HashMap<String, (String, Instant)>,
-    /// `request_id -> preferred account_id`（request middleware 写入，scheduler 消费）
-    request_hints: HashMap<String, RequestAccountHint>,
+    /// `account_id\0config_fingerprint -> StandbyThread`（可选 Standby 预热池）
+    standby_threads: HashMap<String, StandbyThread>,
     /// 遇到 Workspace 策略 403 需要省略 sandbox/approvalPolicy 的账号集合
     relaxed_accounts: HashSet<String>,
     /// 从 `threadTokenUsageUpdated` 观测到的模型上下文窗口
@@ -125,7 +123,64 @@ impl SessionManager {
     }
 
     pub fn mark_relaxed_account(&self, account_id: &str) {
-        self.lock().relaxed_accounts.insert(account_id.to_owned());
+        let mut inner = self.lock();
+        inner.relaxed_accounts.insert(account_id.to_owned());
+        // 该账号切入 relaxed sandbox 后，淘汰此前按非 relaxed 预热的备用线程
+        inner
+            .standby_threads
+            .retain(|_, v| v.account_id != account_id);
+    }
+
+    pub fn has_standby_thread(&self, account_id: &str, config_fingerprint: &str) -> bool {
+        if config_fingerprint.is_empty() {
+            return false;
+        }
+        let mut inner = self.lock();
+        let now = Instant::now();
+        prune_inner(&mut inner, now);
+        let key = Self::acct_key(account_id, config_fingerprint);
+        inner.standby_threads.contains_key(&key)
+    }
+
+    pub fn take_standby_thread(
+        &self,
+        account_id: &str,
+        config_fingerprint: &str,
+    ) -> Option<StandbyThread> {
+        if config_fingerprint.is_empty() {
+            return None;
+        }
+        let mut inner = self.lock();
+        let now = Instant::now();
+        prune_inner(&mut inner, now);
+        let key = Self::acct_key(account_id, config_fingerprint);
+        inner.standby_threads.remove(&key)
+    }
+
+    pub fn put_standby_thread(
+        &self,
+        account_id: &str,
+        config_fingerprint: &str,
+        thread_id: String,
+        applied_service_tier: Option<String>,
+    ) {
+        if config_fingerprint.is_empty() || thread_id.is_empty() {
+            return;
+        }
+        let mut inner = self.lock();
+        let now = Instant::now();
+        prune_inner(&mut inner, now);
+        let key = Self::acct_key(account_id, config_fingerprint);
+        inner.standby_threads.insert(
+            key,
+            StandbyThread {
+                account_id: account_id.to_owned(),
+                thread_id,
+                applied_service_tier,
+                created_at: now,
+            },
+        );
+        prune_standby_cap(&mut inner);
     }
 
     pub fn record_context_window(&self, model: &str, tokens: u64) {
@@ -142,43 +197,6 @@ impl SessionManager {
             .observed_context_windows
             .get(&model.trim().to_ascii_lowercase())
             .copied()
-    }
-
-    /// 由 `request` 中间件记录：某个 `request_id` 携带的工具 `call_id` 属于哪个账号
-    pub fn record_request_hint_from_call_ids(&self, request_id: &str, call_ids: &[String]) {
-        if request_id.is_empty() || call_ids.is_empty() {
-            return;
-        }
-        let mut inner = self.lock();
-        let now = Instant::now();
-        prune_inner(&mut inner, now);
-        for cid in call_ids.iter().rev() {
-            if let Some((acct, ts)) = inner.call_id_to_account.get(cid)
-                && now.duration_since(*ts) <= PENDING_TTL
-            {
-                let acct = acct.clone();
-                inner.request_hints.insert(
-                    request_id.to_owned(),
-                    RequestAccountHint {
-                        account_id: acct,
-                        created_at: now,
-                    },
-                );
-                return;
-            }
-        }
-    }
-
-    /// 由 `scheduler` 读取某次请求是否需要亲和到原账号
-    pub fn take_request_hint(&self, request_id: &str) -> Option<String> {
-        let mut inner = self.lock();
-        let now = Instant::now();
-        prune_inner(&mut inner, now);
-        inner
-            .request_hints
-            .get(request_id)
-            .filter(|h| now.duration_since(h.created_at) <= HINT_TTL)
-            .map(|h| h.account_id.clone())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -251,9 +269,6 @@ impl SessionManager {
             inner
                 .pending_by_account_call
                 .insert(Self::acct_key(account_id, &cid), thread_id.to_owned());
-            inner
-                .call_id_to_account
-                .insert(cid, (account_id.to_owned(), now));
         }
     }
 
@@ -353,9 +368,6 @@ impl SessionManager {
                 updated_at: now,
             },
         );
-        inner
-            .prefix_to_account
-            .insert(prefix_hash.to_owned(), (account_id.to_owned(), now));
     }
 
     pub fn release_conversation_thread(
@@ -404,14 +416,8 @@ fn prune_inner(inner: &mut Inner, now: Instant) {
         }
     }
     inner
-        .call_id_to_account
-        .retain(|_, (_, ts)| now.duration_since(*ts) <= PENDING_TTL);
-    inner
         .conv_threads
         .retain(|_, v| v.in_flight || now.duration_since(v.updated_at) <= CONV_TTL);
-    inner
-        .prefix_to_account
-        .retain(|_, (_, ts)| now.duration_since(*ts) <= CONV_TTL);
     if inner.conv_threads.len() > MAX_CONV_THREADS {
         let mut idle: Vec<(String, Instant)> = inner
             .conv_threads
@@ -426,18 +432,55 @@ fn prune_inner(inner: &mut Inner, now: Instant) {
         }
     }
     inner
-        .request_hints
-        .retain(|_, h| now.duration_since(h.created_at) <= HINT_TTL);
-    if inner.request_hints.len() > MAX_REQUEST_HINTS {
+        .standby_threads
+        .retain(|_, v| now.duration_since(v.created_at) <= STANDBY_TTL);
+    prune_standby_cap(inner);
+}
+
+fn prune_standby_cap(inner: &mut Inner) {
+    if inner.standby_threads.len() > MAX_STANDBY_THREADS {
         let mut keys: Vec<(String, Instant)> = inner
-            .request_hints
+            .standby_threads
             .iter()
             .map(|(k, v)| (k.clone(), v.created_at))
             .collect();
         keys.sort_by_key(|(_, ts)| *ts);
-        let to_drop = inner.request_hints.len().saturating_sub(MAX_REQUEST_HINTS);
+        let to_drop = inner
+            .standby_threads
+            .len()
+            .saturating_sub(MAX_STANDBY_THREADS);
         for (k, _) in keys.into_iter().take(to_drop) {
-            inner.request_hints.remove(&k);
+            inner.standby_threads.remove(&k);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standby_pool_put_take_and_relaxed_purge() {
+        let sm = SessionManager::new();
+        assert!(!sm.has_standby_thread("acct_1", "fp_a"));
+        sm.put_standby_thread(
+            "acct_1",
+            "fp_a",
+            "thr_warm_1".to_owned(),
+            Some("fast".to_owned()),
+        );
+        sm.put_standby_thread("acct_2", "fp_a", "thr_warm_2".to_owned(), None);
+        assert!(sm.has_standby_thread("acct_1", "fp_a"));
+
+        let taken = sm.take_standby_thread("acct_1", "fp_a").unwrap();
+        assert_eq!(taken.thread_id, "thr_warm_1");
+        assert_eq!(taken.applied_service_tier.as_deref(), Some("fast"));
+        assert!(!sm.has_standby_thread("acct_1", "fp_a"));
+
+        sm.put_standby_thread("acct_1", "fp_b", "thr_warm_3".to_owned(), None);
+        sm.mark_relaxed_account("acct_1");
+        assert!(sm.is_relaxed_account("acct_1"));
+        assert!(!sm.has_standby_thread("acct_1", "fp_b"));
+        assert!(sm.has_standby_thread("acct_2", "fp_a"));
     }
 }

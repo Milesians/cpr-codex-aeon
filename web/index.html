@@ -43,7 +43,7 @@
       <div class="stat-card">
         <div class="stat-label">已发布模型</div>
         <div class="stat-value" id="stat-models">-</div>
-        <div class="stat-hint">优先通过 /v1/responses 调用</div>
+        <div class="stat-hint">走 /v1/responses 协议</div>
       </div>
     </section>
 
@@ -90,6 +90,25 @@
           <input id="chk-auto-sync" type="checkbox" />
           <span>后台自动跟踪分组账号变化</span>
         </label>
+        <label class="check-field" title="流式输出期间并发预热 1 个备用云端线程（TTL 4 分钟），加速下一轮独立请求的首字响应">
+          <input id="chk-standby-prewarm" type="checkbox" />
+          <span>启用 Standby 预热池</span>
+        </label>
+      </div>
+
+      <div class="extra-models-bar">
+        <div class="extra-models-head">
+          <div>
+            <span class="extra-models-title">自定义扩展模型（<code>extraModels</code>）</span>
+            <span class="panel-desc">填写不含前缀的上游模型 ID（或点击下方探活结果中的 <code>+ 模型</code> 一键加入），保存后立即发布。</span>
+          </div>
+          <div class="extra-models-form">
+            <input id="inp-extra-model-id" type="text" maxlength="128" placeholder="上游模型 ID，如 gpt-6.3-sol" />
+            <input id="inp-extra-model-name" type="text" maxlength="128" placeholder="显示名称（可选）" />
+            <button id="btn-add-extra-model" class="btn btn-secondary btn-sm" type="button">添加</button>
+          </div>
+        </div>
+        <div id="extra-models-chips" class="chips-wrap"></div>
       </div>
     </section>
 
@@ -99,6 +118,7 @@
           <h2>当前生效账号</h2>
           <p class="panel-desc">仅纳入已选分组内「已启用且状态正常的 OpenAI OAuth 账号」，走账号各自绑定的代理出口。</p>
         </div>
+        <button id="btn-probe-all" class="btn btn-secondary" type="button">一键全部探活</button>
       </div>
       <div class="table-wrap">
         <table class="table">

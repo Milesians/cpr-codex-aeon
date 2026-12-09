@@ -1,6 +1,6 @@
 //! Aeon 常量、模型清单、思考档位、速度档位与云端内置工具冲突规避
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub const ADAPTER_ID: &str = "codex-aeon";
 pub const PLUGIN_ID: &str = "milesians.cpr-codex-aeon";
@@ -24,7 +24,9 @@ pub const RPC_INTERRUPT_TURN: &str =
     "/oaiproto.codex_app_server_backend.ThreadService/InterruptTurn";
 
 pub const AEON_CLOUD_BASELINE_TOKENS: usize = 12_000;
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 272_000;
 pub const MAX_MODEL_CONTEXT_WINDOW: u64 = 872_000;
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 128_000;
 pub const MAX_TOOL_OUTPUT_CHARS: usize = 80_000;
 pub const LOCAL_TOOL_ALIAS_PREFIX: &str = "local__";
 
@@ -78,6 +80,180 @@ pub struct AeonModelSpec {
 }
 
 const ALL_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const MAX_CUSTOM_MODEL_ID_CHARS: usize = 128;
+
+/// 用户在配置中声明的自定义扩展模型（或对内置模型的元数据覆盖）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomAeonModel {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_effort: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_input: Option<bool>,
+}
+
+impl CustomAeonModel {
+    #[must_use]
+    pub fn normalized(&self) -> Option<Self> {
+        let clean_id: String = strip_provider_prefix(&self.id)
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_CUSTOM_MODEL_ID_CHARS)
+            .collect();
+        let clean_id = clean_id.trim().to_owned();
+        if clean_id.is_empty() {
+            return None;
+        }
+        let clean_display: String = self
+            .display_name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_CUSTOM_MODEL_ID_CHARS)
+            .collect();
+        let default_effort = if self.default_effort.trim().is_empty() {
+            String::new()
+        } else {
+            normalize_effort(Some(&self.default_effort), "medium").to_owned()
+        };
+        let mut efforts = Vec::new();
+        for raw in &self.efforts {
+            let norm = normalize_effort(Some(raw), "");
+            if !norm.is_empty() && !efforts.iter().any(|e| e == norm) {
+                efforts.push(norm.to_owned());
+            }
+        }
+        let context_window = self.context_window.filter(|&v| v >= 1024);
+        let max_context_window = self.max_context_window.filter(|&v| v >= 1024);
+        let max_output_tokens = self.max_output_tokens.filter(|&v| v >= 256);
+
+        Some(Self {
+            id: clean_id,
+            display_name: clean_display,
+            context_window,
+            max_context_window,
+            max_output_tokens,
+            default_effort,
+            efforts,
+            image_input: self.image_input,
+        })
+    }
+}
+
+/// 合并内置目录与 `extraModels` 后的完整模型项
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AeonModelEntry {
+    pub id: String,
+    pub display_name: String,
+    pub context_window: u64,
+    pub max_context_window: u64,
+    pub max_output_tokens: u64,
+    pub default_effort: String,
+    pub efforts: Vec<String>,
+    pub image_input: bool,
+    pub is_custom: bool,
+}
+
+impl From<&AeonModelSpec> for AeonModelEntry {
+    fn from(spec: &AeonModelSpec) -> Self {
+        Self {
+            id: spec.id.to_owned(),
+            display_name: spec.display_name.to_owned(),
+            context_window: spec.context_window,
+            max_context_window: spec.max_context_window,
+            max_output_tokens: spec.max_output_tokens,
+            default_effort: spec.default_effort.to_owned(),
+            efforts: spec.efforts.iter().map(|e| (*e).to_owned()).collect(),
+            image_input: spec.image_input,
+            is_custom: false,
+        }
+    }
+}
+
+#[must_use]
+pub fn merge_model_catalog(extra: &[CustomAeonModel]) -> Vec<AeonModelEntry> {
+    let mut out: Vec<AeonModelEntry> = DEFAULT_MODELS.iter().map(AeonModelEntry::from).collect();
+    for raw in extra {
+        let Some(item) = raw.normalized() else {
+            continue;
+        };
+        if let Some(existing) = out.iter_mut().find(|m| m.id.eq_ignore_ascii_case(&item.id)) {
+            if !item.display_name.is_empty() {
+                existing.display_name = item.display_name;
+            }
+            if let Some(cw) = item.context_window {
+                existing.context_window = cw;
+            }
+            if let Some(mcw) = item.max_context_window {
+                existing.max_context_window = mcw.max(existing.context_window);
+            } else if existing.max_context_window < existing.context_window {
+                existing.max_context_window = existing.context_window;
+            }
+            if let Some(mo) = item.max_output_tokens {
+                existing.max_output_tokens = mo;
+            }
+            if !item.default_effort.is_empty() {
+                existing.default_effort = item.default_effort;
+            }
+            if !item.efforts.is_empty() {
+                existing.efforts = item.efforts;
+            }
+            if let Some(img) = item.image_input {
+                existing.image_input = img;
+            }
+            existing.is_custom = true;
+        } else {
+            let cw = item.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW);
+            let mcw = item
+                .max_context_window
+                .unwrap_or(MAX_MODEL_CONTEXT_WINDOW)
+                .max(cw);
+            let efforts = if item.efforts.is_empty() {
+                ALL_EFFORTS.iter().map(|e| (*e).to_owned()).collect()
+            } else {
+                item.efforts
+            };
+            let default_effort = if item.default_effort.is_empty() {
+                efforts
+                    .iter()
+                    .find(|e| e.as_str() == "medium")
+                    .or_else(|| efforts.first())
+                    .cloned()
+                    .unwrap_or_else(|| "medium".to_owned())
+            } else {
+                item.default_effort
+            };
+            out.push(AeonModelEntry {
+                display_name: if item.display_name.is_empty() {
+                    item.id.clone()
+                } else {
+                    item.display_name
+                },
+                id: item.id,
+                context_window: cw,
+                max_context_window: mcw,
+                max_output_tokens: item.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
+                default_effort,
+                efforts,
+                image_input: item.image_input.unwrap_or(true),
+                is_custom: true,
+            });
+        }
+    }
+    out
+}
 
 pub const DEFAULT_MODELS: &[AeonModelSpec] = &[
     AeonModelSpec {

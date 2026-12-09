@@ -11,7 +11,7 @@ use gateway_plugin_sdk::{
         model::{CanonicalEvent, FinishReason, WirePayload},
         upstream_adapter::{
             BuiltinProvider, UpstreamAdapterEvent, UpstreamAdapterRegistration,
-            UpstreamAdapterRequest,
+            UpstreamAdapterRequest, UpstreamFailureKind,
         },
     },
     client::{read_frame, write_frame},
@@ -25,6 +25,7 @@ use tokio::{
 struct MockUpstreamReply {
     status: u16,
     content_type: String,
+    headers: Vec<(String, Vec<u8>)>,
     body: Vec<u8>,
 }
 
@@ -34,6 +35,8 @@ struct FakeHost {
     admin_accounts: Vec<Value>,
     upstream_replies: VecDeque<MockUpstreamReply>,
     upstream_seen: Vec<(String, Value)>,
+    account_http_replies: HashMap<String, MockUpstreamReply>,
+    account_http_seen: Vec<(String, Value)>,
     streams: HashMap<String, Vec<u8>>,
     next_stream_id: u64,
     state: HashMap<(String, String), (Value, u64)>,
@@ -52,6 +55,8 @@ impl FakeHost {
             admin_accounts: Vec::new(),
             upstream_replies: VecDeque::new(),
             upstream_seen: Vec::new(),
+            account_http_replies: HashMap::new(),
+            account_http_seen: Vec::new(),
             streams: HashMap::new(),
             next_stream_id: 1,
             state: HashMap::new(),
@@ -117,8 +122,35 @@ impl FakeHost {
         self.upstream_replies.push_back(MockUpstreamReply {
             status,
             content_type: "application/json".to_owned(),
+            headers: Vec::new(),
             body: serde_json::to_vec(&body).unwrap(),
         });
+    }
+
+    fn push_upstream_json_with_headers(
+        &mut self,
+        status: u16,
+        headers: Vec<(String, Vec<u8>)>,
+        body: Value,
+    ) {
+        self.upstream_replies.push_back(MockUpstreamReply {
+            status,
+            content_type: "application/json".to_owned(),
+            headers,
+            body: serde_json::to_vec(&body).unwrap(),
+        });
+    }
+
+    fn set_account_http_json(&mut self, account_id: &str, status: u16, body: Value) {
+        self.account_http_replies.insert(
+            account_id.to_owned(),
+            MockUpstreamReply {
+                status,
+                content_type: "application/json".to_owned(),
+                headers: Vec::new(),
+                body: serde_json::to_vec(&body).unwrap(),
+            },
+        );
     }
 
     fn push_upstream_ndjson(&mut self, lines: &[Value]) {
@@ -130,6 +162,7 @@ impl FakeHost {
         self.upstream_replies.push_back(MockUpstreamReply {
             status: 200,
             content_type: "application/x-ndjson".to_owned(),
+            headers: Vec::new(),
             body: buf,
         });
     }
@@ -149,6 +182,34 @@ impl FakeHost {
                 }))
                 .unwrap(),
             )),
+            "host.auth.get" => {
+                let req: Value = serde_json::from_slice(payload).unwrap();
+                let acct_id = req["account_id"].as_str().unwrap();
+                let runtime = self
+                    .accounts_runtime
+                    .iter()
+                    .find(|a| a["account_id"].as_str() == Some(acct_id))
+                    .cloned()
+                    .unwrap();
+                let cred = json!({
+                    "account_id": acct_id,
+                    "provider_id": "openai",
+                    "credential_revision": runtime["credential_revision"],
+                    "facts": {
+                        "name": runtime["name"],
+                        "authentication_kind": runtime["authentication_kind"],
+                        "material": { "access_token": format!("tok-{acct_id}") },
+                        "email": runtime["email"],
+                        "upstream_user_id": null,
+                        "upstream_account_id": runtime["upstream_account_id"],
+                        "plan_type": runtime["plan_type"],
+                        "has_refresh_token": true,
+                        "access_token_expires_at_ms": runtime["access_token_expires_at_ms"],
+                        "next_refresh_at_ms": null,
+                    }
+                });
+                Ok((json!({}), serde_json::to_vec(&cred).unwrap()))
+            }
             "host.data.accounts.list" => Ok((
                 json!({}),
                 serde_json::to_vec(&json!({
@@ -192,11 +253,41 @@ impl FakeHost {
                 let stream_id = format!("s-{}", self.next_stream_id);
                 self.next_stream_id += 1;
                 self.streams.insert(stream_id.clone(), reply.body);
+                let mut headers =
+                    vec![("content-type".to_owned(), reply.content_type.into_bytes())];
+                headers.extend(reply.headers);
                 Ok((
                     json!({
                         "status": reply.status,
                         "http_version": "HTTP/2",
-                        "headers": [["content-type", reply.content_type.into_bytes()]],
+                        "headers": headers,
+                        "stream": stream_id,
+                        "trailers": [],
+                    }),
+                    Vec::new(),
+                ))
+            }
+            "host.http.account" => {
+                let acct_id = params["account_id"].as_str().unwrap().to_owned();
+                let body_val: Value = serde_json::from_slice(payload).unwrap_or(Value::Null);
+                self.account_http_seen.push((acct_id.clone(), body_val));
+                let reply = self
+                    .account_http_replies
+                    .get(&acct_id)
+                    .expect("missing mocked account_http reply");
+                let stream_id = format!("s-{}", self.next_stream_id);
+                self.next_stream_id += 1;
+                self.streams.insert(stream_id.clone(), reply.body.clone());
+                let mut headers = vec![(
+                    "content-type".to_owned(),
+                    reply.content_type.clone().into_bytes(),
+                )];
+                headers.extend(reply.headers.clone());
+                Ok((
+                    json!({
+                        "status": reply.status,
+                        "http_version": "HTTP/2",
+                        "headers": headers,
                         "stream": stream_id,
                         "trailers": [],
                     }),
@@ -937,6 +1028,290 @@ async fn tool_call_loop_and_scheduler_affinity_roundtrip() {
             .iter()
             .any(|(m, _)| m.ends_with("RespondServerRequest"))
     );
+
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn probe_single_and_batch_parse_real_asb_proto3_json_shape() {
+    let cfg = json!({ "groupIds": ["grp_aeon"] });
+    let mut host = FakeHost::new(cfg.clone());
+    host.add_account("acct_ok", "oauth", true, "ready", &["grp_aeon"]);
+    host.add_account("acct_err", "oauth", true, "ready", &["grp_aeon"]);
+
+    host.set_account_http_json(
+        "acct_ok",
+        200,
+        json!({
+            "result": {
+                "data": {
+                    "values": [
+                        {
+                            "id": "gpt-6.2-sol",
+                            "model": "gpt-6.2-sol",
+                            "displayName": "GPT-6.2-Sol",
+                            "hidden": false,
+                            "contextWindow": "500000",
+                            "maxContextWindow": "872000",
+                            "maxOutputTokens": "128000",
+                            "defaultReasoningEffort": "medium",
+                            "supportedReasoningEfforts": {
+                                "values": [
+                                    { "reasoningEffort": "low" },
+                                    { "reasoningEffort": "medium" },
+                                    { "reasoningEffort": "high" }
+                                ]
+                            },
+                            "inputModalities": { "values": ["text", "image"] }
+                        },
+                        {
+                            "id": "gpt-6.3-nova",
+                            "displayName": "GPT-6.3-Nova",
+                            "hidden": false,
+                            "contextWindow": "1000000",
+                            "supportedReasoningEfforts": { "values": [{ "reasoningEffort": "high" }] }
+                        },
+                        {
+                            "id": "internal-hidden",
+                            "hidden": true
+                        }
+                    ]
+                }
+            }
+        }),
+    );
+    host.set_account_http_json(
+        "acct_err",
+        200,
+        json!({
+            "error": { "code": 16, "message": "unauthenticated" }
+        }),
+    );
+
+    let mut peer = Peer::start(cfg).await;
+
+    // 1. 单账号探活：校验请求体为 { "limit": 100 } 且正确解析 values[]、过滤 hidden
+    let (probe_res, probe_payload, _) = peer
+        .call(
+            &mut host,
+            Stage::Management,
+            "management.handle",
+            json!({
+                "method": "POST",
+                "path": "api/probe",
+                "query": "",
+                "content_type": "application/json",
+                "headers": [],
+            }),
+            serde_json::to_vec(&json!({ "accountId": "acct_ok" })).unwrap(),
+        )
+        .await;
+    assert_eq!(probe_res["status"], 200);
+    let probe_json: Value = serde_json::from_slice(&probe_payload).unwrap();
+    assert_eq!(probe_json["ok"], true);
+    assert_eq!(probe_json["data"]["modelCount"], 2);
+    assert!(probe_json["data"]["latencyMs"].is_u64());
+    assert_eq!(probe_json["data"]["models"][0]["id"], "gpt-6.2-sol");
+    assert_eq!(probe_json["data"]["models"][0]["contextWindow"], 500_000);
+    assert_eq!(
+        probe_json["data"]["models"][0]["efforts"],
+        json!(["low", "medium", "high"])
+    );
+    assert_eq!(probe_json["data"]["models"][1]["id"], "gpt-6.3-nova");
+    assert_eq!(
+        host.account_http_seen[0].1,
+        json!({
+            "method": "/oaiproto.codex_app_server_backend.DiscoveryService/ListModels",
+            "request": { "limit": 100 }
+        })
+    );
+
+    // 2. 一键全部探活：单账号失败不影响整批返回
+    let (batch_res, batch_payload, _) = peer
+        .call(
+            &mut host,
+            Stage::Management,
+            "management.handle",
+            json!({
+                "method": "POST",
+                "path": "api/probe-all",
+                "query": "",
+                "content_type": "application/json",
+                "headers": [],
+            }),
+            b"{}".to_vec(),
+        )
+        .await;
+    assert_eq!(batch_res["status"], 200);
+    let batch_json: Value = serde_json::from_slice(&batch_payload).unwrap();
+    assert_eq!(batch_json["ok"], true);
+    assert_eq!(batch_json["data"]["total"], 2);
+    assert_eq!(batch_json["data"]["okCount"], 1);
+    assert_eq!(batch_json["data"]["failedCount"], 1);
+
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn extra_models_register_in_adapter_and_catalog_and_estimated_usage_fallback() {
+    let cfg = json!({
+        "groupIds": ["grp_aeon"],
+        "modelPrefix": "aeon/",
+        "extraModels": [
+            {
+                "id": "gpt-6.3-nova",
+                "displayName": "GPT-6.3-Nova",
+                "contextWindow": 500000,
+                "maxContextWindow": 1000000,
+                "defaultEffort": "high"
+            }
+        ]
+    });
+    let mut host = FakeHost::new(cfg.clone());
+    host.add_account("acct_ok", "oauth", true, "ready", &["grp_aeon"]);
+    let mut peer = Peer::start(cfg).await;
+
+    let (_, reg_bytes, _) = peer
+        .call(
+            &mut host,
+            Stage::Registration,
+            "upstream_adapter.register",
+            json!({}),
+            Vec::new(),
+        )
+        .await;
+    let reg: UpstreamAdapterRegistration = serde_json::from_slice(&reg_bytes).unwrap();
+    assert_eq!(reg.adapters[0].models.len(), 9);
+    assert!(
+        reg.adapters[0]
+            .models
+            .iter()
+            .any(|m| m == "aeon/gpt-6.3-nova")
+    );
+
+    let (_, cat_bytes, _) = peer
+        .call(
+            &mut host,
+            Stage::Registration,
+            "model_catalog.register",
+            json!({}),
+            Vec::new(),
+        )
+        .await;
+    let cat: ModelCatalogRegistrationV2 = serde_json::from_slice(&cat_bytes).unwrap();
+    let custom_model = cat
+        .models
+        .iter()
+        .find(|m| m.id == "aeon/gpt-6.3-nova")
+        .expect("custom model should be published");
+    assert_eq!(
+        custom_model.presentation.max_context_window_tokens,
+        Some(1_000_000)
+    );
+
+    // 正常 TurnCompleted 但上游未推 threadTokenUsageUpdated -> 触发非零保守估算兜底
+    host.push_upstream_json(200, json!({ "result": { "thread": { "id": "thr_est" } } }));
+    host.push_upstream_ndjson(&[
+        json!({ "result": { "notification": { "turnStarted": { "params": { "turn": { "id": "turn_est" } } } } } }),
+        json!({ "result": { "notification": { "itemAgentMessageDelta": { "params": { "turnId": "turn_est", "delta": "Estimated reply!" } } } } }),
+        json!({ "result": { "notification": { "turnCompleted": { "params": { "turn": { "id": "turn_est", "status": "TURN_STATUS_COMPLETED" } } } } } }),
+    ]);
+    host.push_upstream_json(
+        200,
+        json!({ "result": { "turn": { "id": "turn_est" }, "admissionOutcome": "ADMITTED" } }),
+    );
+
+    let req = UpstreamAdapterRequest {
+        adapter_id: "codex-aeon".to_owned(),
+        provider: BuiltinProvider::OpenAi,
+        upstream_model: "aeon/gpt-6.3-nova".to_owned(),
+        client_key_id: "key_1".to_owned(),
+        account_id: "acct_ok".to_owned(),
+        credential_revision: 1,
+        protocol: "openai".to_owned(),
+        client_transport: "http_sse".to_owned(),
+        fast_mode: "default".to_owned(),
+        request_elapsed_ms: 0,
+        headers: Vec::new(),
+        continuation: None,
+    };
+    let req_body = serde_json::to_vec(&json!({
+        "model": "aeon/gpt-6.3-nova",
+        "input": "Hello custom model"
+    }))
+    .unwrap();
+    let (_, _, chunks) = peer
+        .call(
+            &mut host,
+            Stage::Upstream,
+            "upstream_adapter.execute",
+            json!({}),
+            req.encode(req_body).unwrap(),
+        )
+        .await;
+    let decoded: Vec<UpstreamAdapterEvent> = chunks
+        .iter()
+        .map(|c| UpstreamAdapterEvent::decode(c).unwrap())
+        .collect();
+    let last = decoded.last().unwrap();
+    assert!(last.event.facts.iter().any(|f| {
+        matches!(
+            f,
+            CanonicalEvent::Usage { usage }
+                if usage.input_tokens.unwrap_or(0) > 0 && usage.output_tokens.unwrap_or(0) > 0
+        )
+    }));
+
+    // 429 usage_limit_reached + resets_in_seconds -> QuotaExhausted + retry_after_ms
+    host.push_upstream_json_with_headers(
+        429,
+        Vec::new(),
+        json!({
+            "error": {
+                "type": "usage_limit_reached",
+                "message": "The usage limit has been reached",
+                "resets_in_seconds": 60
+            }
+        }),
+    );
+    let req_429 = UpstreamAdapterRequest {
+        adapter_id: "codex-aeon".to_owned(),
+        provider: BuiltinProvider::OpenAi,
+        upstream_model: "aeon/gpt-6.3-nova".to_owned(),
+        client_key_id: "key_1".to_owned(),
+        account_id: "acct_ok".to_owned(),
+        credential_revision: 1,
+        protocol: "openai".to_owned(),
+        client_transport: "http_sse".to_owned(),
+        fast_mode: "default".to_owned(),
+        request_elapsed_ms: 0,
+        headers: Vec::new(),
+        continuation: None,
+    };
+    let req_body_429 = serde_json::to_vec(&json!({
+        "model": "aeon/gpt-6.3-nova",
+        "input": "Trigger 429"
+    }))
+    .unwrap();
+    let (_, _, chunks_429) = peer
+        .call(
+            &mut host,
+            Stage::Upstream,
+            "upstream_adapter.execute",
+            json!({}),
+            req_429.encode(req_body_429).unwrap(),
+        )
+        .await;
+    let decoded_429: Vec<UpstreamAdapterEvent> = chunks_429
+        .iter()
+        .map(|c| UpstreamAdapterEvent::decode(c).unwrap())
+        .collect();
+    let failure = decoded_429
+        .last()
+        .and_then(|e| e.failure.as_ref())
+        .expect("expected failure event");
+    assert_eq!(failure.kind, UpstreamFailureKind::QuotaExhausted);
+    assert_eq!(failure.retry_after_ms, Some(60_000));
 
     peer.shutdown().await;
 }

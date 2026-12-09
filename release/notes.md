@@ -1,5 +1,19 @@
 # 发布说明
 
+## v0.2.0
+
+- **修复账号连通性探活（`POST api/probe`）必败的根因**：
+  - 请求体由 ASB 不识别的 `{ "includeHidden": false }` 修正为真实 Proto3 协议 `{ "limit": 100 }`
+  - 响应体解析修正为兼容 ASB 真实 Proto3 JSON 包装结构 `result.data.values[]` 与 `supportedReasoningEfforts.values[]`（并过滤 `hidden: true` 模型、检查 RPC 级 `error` 字段、记录 `latencyMs` 耗时与上下文窗口元数据）
+- **新增一键批量探活与新模型动态发现**：新增 `POST api/probe-all` 接口（并发上限 3，单账号失败不中断整批），管理页支持「一键全部探活」，并在探活结果中自动标出尚未入库的 Codex Cloud 新模型，点击 `+ 模型名` 即可一键加入扩展目录
+- **新增自定义扩展模型清单（`extraModels`）**：支持在配置与管理页补充或覆盖内置 8 个模型之外的 Codex Cloud 新模型，保存后自动热发布到 CPR 模型目录与上游适配器，无需等待插件发版
+- **新增可选 Standby 预热池（`standbyPrewarm`，默认关闭）**：流式输出期间在当前调用生命周期内并发预热 1 个备用云端线程（TTL 4 分钟，随调用退出立即回收、403 降级时自动淘汰），加速下一轮独立请求的首字响应
+- **增强流控、容错与计费兜底**：
+  - 监听 CPR `CallCancellation` 与流关闭信号，客户端中途断开时立即中止 `Attach` 流并尽力发送 `InterruptTurn`，避免继续消耗云端额度
+  - 完善 `429` 额度耗尽分类（同时检查 `codexErrorInfo` / `error.type` / `error.code` / `message` 中的 `usage_limit` / `quota`），并解析 `Retry-After` 响应头及 `resets_in_seconds` / `retry_after_ms` 供 CPR 精准冷却账号
+  - 常规 `TurnCompleted` 若上游漏推 `threadTokenUsageUpdated`，同样触发保守估算 Token 兜底，避免个别请求落成 `0 token / $0`
+- **管理页与代码清理**：模型卡片新增一键复制对外模型名、状态卡展示最近后台对账时间，并清理 `v0.1.2` 移除中间件后残留的死代码
+
 ## v0.1.5
 
 - 修复 Codex Cloud ASB（Proto3 JSON）将 `int64` Token 计数字段序列化为字符串（如 `"120"`）时，原 `Value::as_u64()` 解析返回 `None` 导致 `inputTokens` / `outputTokens` / `cachedInputTokens` / `modelContextWindow` 全落为 `0`、CPR 账本不计费（显示 `$0 / 0 token`）的问题
