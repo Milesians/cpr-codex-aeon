@@ -206,11 +206,17 @@ impl FakeHost {
                 let uri = params["uri"].as_str().unwrap();
                 let req_method = params["method"].as_str().unwrap();
                 let resp_val = match (req_method, uri) {
-                    ("GET", "/api/admin/account-groups/options") => {
-                        json!({ "ok": true, "data": { "items": self.admin_groups } })
-                    }
+                    ("GET", u) if u.starts_with("/api/admin/account-groups/options") => json!({
+                        "code": 200,
+                        "message": "ok",
+                        "data": {
+                            "items": self.admin_groups,
+                            "page": { "page": 1, "pageSize": 200, "total": self.admin_groups.len(), "totalPages": 1 }
+                        }
+                    }),
                     ("GET", "/api/admin/plugins/instances") => json!({
-                        "ok": true,
+                        "code": 200,
+                        "message": "ok",
                         "data": [{
                             "id": "inst-aeon-1",
                             "name": "Codex Aeon",
@@ -227,7 +233,8 @@ impl FakeHost {
                         self.instance_revision += 1;
                         self.instance_config = body_json["instance"]["configuration"].clone();
                         json!({
-                            "ok": true,
+                            "code": 200,
+                            "message": "ok",
                             "data": { "id": "inst-aeon-1", "configRevision": self.instance_revision }
                         })
                     }

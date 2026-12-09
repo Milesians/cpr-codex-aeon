@@ -11,6 +11,8 @@ use crate::config::PluginConfig;
 
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const TIMEOUT_MS: u64 = 20_000;
+const PAGE_SIZE: u32 = 200;
+const MAX_PAGES: u32 = 50;
 const GROUPS_OPTIONS: &str = "/api/admin/account-groups/options";
 const PLUGIN_INSTANCES: &str = "/api/admin/plugins/instances";
 const PLUGIN_INSTANCES_UPDATE: &str = "/api/admin/plugins/instances/update";
@@ -33,15 +35,25 @@ const fn default_true() -> bool {
 #[derive(Deserialize)]
 struct AdminEnvelope<T> {
     #[serde(default)]
-    ok: bool,
+    code: Value,
+    #[serde(default)]
+    message: String,
     data: Option<T>,
-    error: Option<AdminErrorBody>,
 }
 
 #[derive(Deserialize)]
-struct AdminErrorBody {
+#[serde(rename_all = "camelCase")]
+struct PageMeta {
     #[serde(default)]
-    message: String,
+    total_pages: u32,
+}
+
+#[derive(Deserialize)]
+struct GroupOptionsPage {
+    #[serde(default)]
+    items: Vec<AccountGroupOption>,
+    #[serde(default)]
+    page: Option<PageMeta>,
 }
 
 #[derive(Deserialize)]
@@ -112,12 +124,12 @@ async fn dispatch_json<T: DeserializeOwned>(
         format!("解析管理接口 JSON 失败 (HTTP {status}): {e} ({preview})")
     })?;
 
-    if !(200..300).contains(&status) || !env.ok {
-        let msg = env
-            .error
-            .map(|e| e.message)
-            .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| format!("CPR 管理接口返回 HTTP {status}"));
+    if !(200..300).contains(&status) || env.code.as_u64() != Some(200) {
+        let msg = if env.message.trim().is_empty() {
+            format!("CPR 管理接口返回 HTTP {status}")
+        } else {
+            format!("CPR 管理接口拒绝（HTTP {status}）：{}", env.message.trim())
+        };
         return Err(msg);
     }
 
@@ -125,15 +137,24 @@ async fn dispatch_json<T: DeserializeOwned>(
         .ok_or_else(|| "CPR 管理接口未返回 data 字段".to_owned())
 }
 
-/// 读取 CPR 全部账号分组选项
+/// 分页读取 CPR 全部账号分组选项
 pub async fn list_account_groups(host: &HostClient) -> Result<Vec<AccountGroupOption>, String> {
-    let raw: Value = dispatch_json(host, "GET", GROUPS_OPTIONS, None).await?;
-    let list_val = raw
-        .get("items")
-        .or_else(|| raw.get("groups"))
-        .unwrap_or(&raw);
-    let mut groups: Vec<AccountGroupOption> =
-        serde_json::from_value(list_val.clone()).map_err(|e| format!("解析分组列表失败: {e}"))?;
+    let mut groups = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for page in 1..=MAX_PAGES {
+        let uri = format!("{GROUPS_OPTIONS}?page={page}&pageSize={PAGE_SIZE}");
+        let res: GroupOptionsPage = dispatch_json(host, "GET", &uri, None).await?;
+        let n = res.items.len();
+        for g in res.items {
+            if !g.id.trim().is_empty() && seen.insert(g.id.clone()) {
+                groups.push(g);
+            }
+        }
+        let total_pages = res.page.map_or(1, |p| p.total_pages);
+        if n < PAGE_SIZE as usize || page >= total_pages {
+            break;
+        }
+    }
     groups.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
     Ok(groups)
 }

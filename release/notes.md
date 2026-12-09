@@ -1,5 +1,10 @@
 # 发布说明
 
+## v0.1.1
+
+- 修复调用 CPR 管理接口（`/api/admin/account-groups/options`、`/api/admin/plugins/instances`）时响应信封解析与 CPR 真实 `{ code: 200, message, data }` 格式不一致，导致管理页加载分组报 502 的问题
+- 为分组选项拉取补充完整分页支持（每页 200 条）
+
 ## v0.1.0
 
 - 首次发布 `milesians.cpr-codex-aeon`（Codex Aeon 上游适配器）
