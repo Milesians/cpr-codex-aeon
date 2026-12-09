@@ -2,9 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use gateway_plugin_sdk::{PluginFault, client::HostClient};
+use gateway_plugin_sdk::{PluginFault, call::host::LogLevel, client::HostClient};
 use serde::Serialize;
+use serde_json::json;
 
+use crate::admin;
 use crate::host;
 
 #[derive(Debug, Clone, Serialize)]
@@ -48,18 +50,33 @@ pub fn is_account_eligible_for_aeon(
     )
 }
 
-/// 联合查询 `host.auth.list` 与 `host.data.accounts.list`，计算所选分组下应接入 Aeon 的账号集合
+/// 联合查询 `host.auth.list` 与 `/api/admin/accounts`（失败时回退 `host.data.accounts.list`），
+/// 计算所选分组下应接入 Aeon 的账号集合
 pub async fn resolve_group_accounts(
     host: &HostClient,
     selected_group_ids: &[String],
 ) -> Result<GroupResolution, PluginFault> {
     let runtime_accounts = host::openai_runtime_accounts(host).await?;
-    let facts = host::openai_account_facts(host).await?;
-
-    let mut facts_by_id: HashMap<String, _> = facts
-        .into_iter()
-        .map(|f| (f.account_id.clone(), f))
-        .collect();
+    let mut groups_by_account: HashMap<String, Vec<String>> =
+        match admin::list_openai_account_group_map(host).await {
+            Ok(map) => map,
+            Err(err) => {
+                let mut fields = BTreeMap::new();
+                fields.insert("error".to_owned(), json!(err));
+                host::log(
+                    host,
+                    LogLevel::Warn,
+                    "aeon.groups.admin_accounts_fallback",
+                    fields,
+                )
+                .await;
+                host::openai_account_facts(host)
+                    .await?
+                    .into_iter()
+                    .map(|f| (f.account_id, f.group_ids))
+                    .collect()
+            }
+        };
 
     let selected: BTreeSet<&str> = selected_group_ids
         .iter()
@@ -81,9 +98,8 @@ pub async fn resolve_group_accounts(
         }
         total_eligible_oauth += 1;
 
-        let group_ids = facts_by_id
+        let group_ids = groups_by_account
             .remove(&acct.account_id)
-            .map(|f| f.group_ids)
             .unwrap_or_default();
 
         for gid in &group_ids {

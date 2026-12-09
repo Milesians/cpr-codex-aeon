@@ -1,5 +1,9 @@
 # 发布说明
 
+## v0.1.4
+
+- 修复在 CPR `v3.62.0` 中 `生效 OAuth 账号` 始终为 `0`、分组卡片下 `可用 OAuth` 始终为 `0` 的根因：CPR 的 `host.data.accounts.list`（Postgres `list_plugin_accounts`）未加载账号分组关联，返回的 `group_ids` 恒为空；现改由 `/api/admin/accounts?provider=openai` 分页读取真实分组归属（失败时仍回退 `host.data.accounts.list`），勾选分组后即可正确纳入全部可用 OAuth 账号并注册 Aeon 适配器与模型目录
+
 ## v0.1.3
 
 - 新增可配置对外模型前缀 `modelPrefix`（默认 `aeon/`），发布的模型名为 `aeon/gpt-6.2-sol` 等，与 CPR 原生同名模型严格隔离；CPR 路由时会自动将候选账号收窄至已开启 Aeon 分组的 OAuth 账号，杜绝请求误落到普通 ChatGPT 链路触发原生限额 429

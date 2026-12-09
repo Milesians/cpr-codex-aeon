@@ -31,6 +31,7 @@ struct MockUpstreamReply {
 struct FakeHost {
     accounts_runtime: Vec<Value>,
     accounts_facts: Vec<Value>,
+    admin_accounts: Vec<Value>,
     upstream_replies: VecDeque<MockUpstreamReply>,
     upstream_seen: Vec<(String, Value)>,
     streams: HashMap<String, Vec<u8>>,
@@ -48,6 +49,7 @@ impl FakeHost {
         Self {
             accounts_runtime: Vec::new(),
             accounts_facts: Vec::new(),
+            admin_accounts: Vec::new(),
             upstream_replies: VecDeque::new(),
             upstream_seen: Vec::new(),
             streams: HashMap::new(),
@@ -81,14 +83,33 @@ impl FakeHost {
             "access_token_expires_at_ms": 4_102_444_800_000_i64,
             "next_refresh_at_ms": null,
         }));
+        // 模拟 CPR v3.62.0 Postgres `list_plugin_accounts` 真实行为：group_ids 恒为空
         self.accounts_facts.push(json!({
             "account_id": id,
             "provider_id": "openai",
             "name": format!("Name {id}"),
             "email": format!("{id}@example.com"),
-            "group_ids": groups,
+            "group_ids": [],
             "enabled": enabled,
             "updated_at_ms": 1_700_000_000_000_i64,
+        }));
+        let group_refs: Vec<Value> = groups
+            .iter()
+            .map(|gid| {
+                json!({
+                    "id": gid,
+                    "name": gid,
+                    "color": "#3b82f6",
+                    "enabled": true,
+                })
+            })
+            .collect();
+        self.admin_accounts.push(json!({
+            "id": id,
+            "name": format!("Name {id}"),
+            "provider": "openai",
+            "groups": group_refs,
+            "enabled": enabled,
         }));
     }
 
@@ -208,6 +229,14 @@ impl FakeHost {
                         "data": {
                             "items": self.admin_groups,
                             "page": { "page": 1, "pageSize": 200, "total": self.admin_groups.len(), "totalPages": 1 }
+                        }
+                    }),
+                    ("GET", u) if u.starts_with("/api/admin/accounts?") => json!({
+                        "code": 200,
+                        "message": "ok",
+                        "data": {
+                            "items": self.admin_accounts,
+                            "page": { "page": 1, "pageSize": 200, "total": self.admin_accounts.len(), "totalPages": 1 }
                         }
                     }),
                     ("GET", "/api/admin/plugins/instances") => json!({

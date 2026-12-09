@@ -1,5 +1,7 @@
 //! 经 `host.http.dispatch` 调用 CPR 管理接口：读取分组列表、热更新本插件实例配置
 
+use std::collections::{BTreeSet, HashMap};
+
 use gateway_plugin_sdk::{
     call::middleware::{MiddlewareHeader, http::Version},
     client::{HostClient, HttpBody, HttpFrame, HttpRequest},
@@ -14,6 +16,7 @@ const TIMEOUT_MS: u64 = 20_000;
 const PAGE_SIZE: u32 = 200;
 const MAX_PAGES: u32 = 50;
 const GROUPS_OPTIONS: &str = "/api/admin/account-groups/options";
+const ADMIN_ACCOUNTS: &str = "/api/admin/accounts";
 const PLUGIN_INSTANCES: &str = "/api/admin/plugins/instances";
 const PLUGIN_INSTANCES_UPDATE: &str = "/api/admin/plugins/instances/update";
 
@@ -52,6 +55,26 @@ struct PageMeta {
 struct GroupOptionsPage {
     #[serde(default)]
     items: Vec<AccountGroupOption>,
+    #[serde(default)]
+    page: Option<PageMeta>,
+}
+
+#[derive(Deserialize)]
+struct AccountGroupRefItem {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct AdminAccountItem {
+    id: String,
+    #[serde(default)]
+    groups: Vec<AccountGroupRefItem>,
+}
+
+#[derive(Deserialize)]
+struct AdminAccountsPage {
+    #[serde(default)]
+    items: Vec<AdminAccountItem>,
     #[serde(default)]
     page: Option<PageMeta>,
 }
@@ -140,7 +163,7 @@ async fn dispatch_json<T: DeserializeOwned>(
 /// 分页读取 CPR 全部账号分组选项
 pub async fn list_account_groups(host: &HostClient) -> Result<Vec<AccountGroupOption>, String> {
     let mut groups = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for page in 1..=MAX_PAGES {
         let uri = format!("{GROUPS_OPTIONS}?page={page}&pageSize={PAGE_SIZE}");
         let res: GroupOptionsPage = dispatch_json(host, "GET", &uri, None).await?;
@@ -157,6 +180,44 @@ pub async fn list_account_groups(host: &HostClient) -> Result<Vec<AccountGroupOp
     }
     groups.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
     Ok(groups)
+}
+
+/// 分页读取全部 OpenAI 账号所属分组 ID 映射（`account_id -> Vec<group_id>`）
+///
+/// CPR v3.62.0 的 `host.data.accounts.list`（Postgres `list_plugin_accounts`）未加载分组关联，
+/// `groups` 恒为空；此处直接走 `/api/admin/accounts?provider=openai` 获取真实分组归属。
+pub async fn list_openai_account_group_map(
+    host: &HostClient,
+) -> Result<HashMap<String, Vec<String>>, String> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for page in 1..=MAX_PAGES {
+        let uri = format!("{ADMIN_ACCOUNTS}?provider=openai&page={page}&pageSize={PAGE_SIZE}");
+        let res: AdminAccountsPage = dispatch_json(host, "GET", &uri, None).await?;
+        let n = res.items.len();
+        for item in res.items {
+            if item.id.trim().is_empty() {
+                continue;
+            }
+            let mut seen = BTreeSet::new();
+            let gids: Vec<String> = item
+                .groups
+                .into_iter()
+                .filter_map(|g| {
+                    let clean = g.id.trim();
+                    if clean.is_empty() || !seen.insert(clean.to_owned()) {
+                        return None;
+                    }
+                    Some(clean.to_owned())
+                })
+                .collect();
+            map.insert(item.id, gids);
+        }
+        let total_pages = res.page.map_or(1, |p| p.total_pages);
+        if n < PAGE_SIZE as usize || page >= total_pages {
+            break;
+        }
+    }
+    Ok(map)
 }
 
 /// 读取当前插件实例并提交更新后的 `PluginConfig`，触发宿主原子热重载与重新注册
