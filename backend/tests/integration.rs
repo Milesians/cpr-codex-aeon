@@ -1,0 +1,918 @@
+//! 端到端 RPC v7 集成测试：验证按分组注册、模型目录发布、Aeon 流式推理、工具调用闭环调度亲和与分组自动热同步
+
+use std::collections::{HashMap, VecDeque};
+
+use cpr_codex_aeon::{manifest, models::PLUGIN_ID, serve};
+use gateway_plugin_sdk::{
+    CallContext, Frame, Handshake, Message, PROTOCOL_VERSION, PluginFault, ResolvedCallBudgets,
+    Stage,
+    call::{
+        catalog::ModelCatalogRegistrationV2,
+        model::{CanonicalEvent, FinishReason, WirePayload},
+        policy::{
+            AccountScheduleCandidate, AccountScheduleDecision, AccountScheduleRequest,
+            AccountScheduleRole,
+        },
+        upstream_adapter::{
+            BuiltinProvider, UpstreamAdapterEvent, UpstreamAdapterRegistration,
+            UpstreamAdapterRequest,
+        },
+    },
+    client::{read_frame, write_frame},
+};
+use serde_json::{Value, json};
+use tokio::{
+    io::{DuplexStream, ReadHalf, WriteHalf},
+    task::JoinHandle,
+};
+
+struct MockUpstreamReply {
+    status: u16,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+struct FakeHost {
+    accounts_runtime: Vec<Value>,
+    accounts_facts: Vec<Value>,
+    upstream_replies: VecDeque<MockUpstreamReply>,
+    upstream_seen: Vec<(String, Value)>,
+    streams: HashMap<String, Vec<u8>>,
+    next_stream_id: u64,
+    state: HashMap<(String, String), (Value, u64)>,
+    admin_groups: Vec<Value>,
+    instance_revision: u64,
+    instance_config: Value,
+    instance_updates: Vec<Value>,
+    http_dispatch_bodies: HashMap<String, Vec<u8>>,
+}
+
+impl FakeHost {
+    fn new(config: Value) -> Self {
+        Self {
+            accounts_runtime: Vec::new(),
+            accounts_facts: Vec::new(),
+            upstream_replies: VecDeque::new(),
+            upstream_seen: Vec::new(),
+            streams: HashMap::new(),
+            next_stream_id: 1,
+            state: HashMap::new(),
+            admin_groups: vec![
+                json!({"id": "grp_aeon", "name": "Aeon 组", "color": "#3b82f6", "enabled": true}),
+                json!({"id": "grp_other", "name": "普通组", "color": "#94a3b8", "enabled": true}),
+            ],
+            instance_revision: 3,
+            instance_config: config,
+            instance_updates: Vec::new(),
+            http_dispatch_bodies: HashMap::new(),
+        }
+    }
+
+    fn add_account(&mut self, id: &str, kind: &str, enabled: bool, state: &str, groups: &[&str]) {
+        self.accounts_runtime.push(json!({
+            "account_id": id,
+            "provider_id": "openai",
+            "credential_revision": 1,
+            "name": format!("Name {id}"),
+            "email": format!("{id}@example.com"),
+            "upstream_user_id": null,
+            "upstream_account_id": format!("acct-{id}"),
+            "plan_type": "pro",
+            "authentication_kind": kind,
+            "enabled": enabled,
+            "credential_state": state,
+            "has_refresh_token": true,
+            "access_token_expires_at_ms": 4_102_444_800_000_i64,
+            "next_refresh_at_ms": null,
+        }));
+        self.accounts_facts.push(json!({
+            "account_id": id,
+            "provider_id": "openai",
+            "name": format!("Name {id}"),
+            "email": format!("{id}@example.com"),
+            "group_ids": groups,
+            "enabled": enabled,
+            "updated_at_ms": 1_700_000_000_000_i64,
+        }));
+    }
+
+    fn push_upstream_json(&mut self, status: u16, body: Value) {
+        self.upstream_replies.push_back(MockUpstreamReply {
+            status,
+            content_type: "application/json".to_owned(),
+            body: serde_json::to_vec(&body).unwrap(),
+        });
+    }
+
+    fn push_upstream_ndjson(&mut self, lines: &[Value]) {
+        let mut buf = Vec::new();
+        for l in lines {
+            buf.extend_from_slice(&serde_json::to_vec(l).unwrap());
+            buf.push(b'\n');
+        }
+        self.upstream_replies.push_back(MockUpstreamReply {
+            status: 200,
+            content_type: "application/x-ndjson".to_owned(),
+            body: buf,
+        });
+    }
+
+    fn handle_callback(
+        &mut self,
+        method: &str,
+        params: &Value,
+        payload: &[u8],
+    ) -> Result<(Value, Vec<u8>), PluginFault> {
+        match method {
+            "host.auth.list" => Ok((
+                json!({}),
+                serde_json::to_vec(&json!({
+                    "accounts": self.accounts_runtime,
+                    "next_cursor": null,
+                }))
+                .unwrap(),
+            )),
+            "host.data.accounts.list" => Ok((
+                json!({}),
+                serde_json::to_vec(&json!({
+                    "schema_version": 1,
+                    "accounts": self.accounts_facts,
+                    "next_cursor": null,
+                }))
+                .unwrap(),
+            )),
+            "host.state.get" => {
+                let ns = params["namespace"].as_str().unwrap().to_owned();
+                let key = params["key"].as_str().unwrap().to_owned();
+                let record = self.state.get(&(ns, key)).map(|(v, ver)| {
+                    json!({
+                        "version": ver,
+                        "value": v,
+                    })
+                });
+                Ok((json!({ "record": record }), Vec::new()))
+            }
+            "host.state.put" => {
+                let ns = params["namespace"].as_str().unwrap().to_owned();
+                let key = params["key"].as_str().unwrap().to_owned();
+                let next_ver = self
+                    .state
+                    .get(&(ns.clone(), key.clone()))
+                    .map_or(1, |(_, v)| v + 1);
+                self.state
+                    .insert((ns, key), (params["value"].clone(), next_ver));
+                Ok((json!({ "version": next_ver }), Vec::new()))
+            }
+            "host.log" => Ok((json!({ "recorded": true }), Vec::new())),
+            "host.upstream.http.do_stream" | "host.upstream.http.do" => {
+                let body_val: Value = serde_json::from_slice(payload).unwrap_or(Value::Null);
+                let rpc_method = body_val["method"].as_str().unwrap_or("").to_owned();
+                self.upstream_seen.push((rpc_method, body_val));
+                let reply = self
+                    .upstream_replies
+                    .pop_front()
+                    .expect("missing mocked upstream reply");
+                let stream_id = format!("s-{}", self.next_stream_id);
+                self.next_stream_id += 1;
+                self.streams.insert(stream_id.clone(), reply.body);
+                Ok((
+                    json!({
+                        "status": reply.status,
+                        "http_version": "HTTP/2",
+                        "headers": [["content-type", reply.content_type.into_bytes()]],
+                        "stream": stream_id,
+                        "trailers": [],
+                    }),
+                    Vec::new(),
+                ))
+            }
+            "host.upstream.http.stream_read" | "host.http.stream_read" => {
+                let id = params["stream"].as_str().unwrap();
+                let max = params["maximum_bytes"].as_u64().unwrap() as usize;
+                let buf = self.streams.get_mut(id).expect("unknown stream");
+                if buf.is_empty() {
+                    return Ok((json!({ "eof": true, "trailers": [] }), Vec::new()));
+                }
+                let n = buf.len().min(max).min(64);
+                let chunk: Vec<u8> = buf.drain(..n).collect();
+                Ok((json!({ "eof": false, "trailers": [] }), chunk))
+            }
+            "host.upstream.http.stream_close" | "host.http.stream_close" => {
+                let id = params["stream"].as_str().unwrap();
+                self.streams.remove(id);
+                Ok((json!({}), Vec::new()))
+            }
+            "host.http.dispatch" => {
+                let uri = params["uri"].as_str().unwrap();
+                let req_method = params["method"].as_str().unwrap();
+                let resp_val = match (req_method, uri) {
+                    ("GET", "/api/admin/account-groups/options") => {
+                        json!({ "ok": true, "data": { "items": self.admin_groups } })
+                    }
+                    ("GET", "/api/admin/plugins/instances") => json!({
+                        "ok": true,
+                        "data": [{
+                            "id": "inst-aeon-1",
+                            "name": "Codex Aeon",
+                            "artifactSha256": "a".repeat(64),
+                            "enabled": true,
+                            "configuration": self.instance_config,
+                            "bindings": [],
+                            "revision": self.instance_revision,
+                        }]
+                    }),
+                    ("POST", "/api/admin/plugins/instances/update") => {
+                        let body_json: Value = serde_json::from_slice(payload).unwrap();
+                        self.instance_updates.push(body_json.clone());
+                        self.instance_revision += 1;
+                        self.instance_config = body_json["instance"]["configuration"].clone();
+                        json!({
+                            "ok": true,
+                            "data": { "id": "inst-aeon-1", "configRevision": self.instance_revision }
+                        })
+                    }
+                    _ => panic!("unexpected dispatch {req_method} {uri}"),
+                };
+                let body_id = format!("body-{}", self.next_stream_id);
+                self.next_stream_id += 1;
+                self.http_dispatch_bodies
+                    .insert(body_id.clone(), serde_json::to_vec(&resp_val).unwrap());
+                Ok((
+                    json!({
+                        "status": 200,
+                        "version": "HTTP/1.1",
+                        "headers": [],
+                        "body": { "kind": "handle", "handle": body_id },
+                        "response": null,
+                        "session": false,
+                    }),
+                    Vec::new(),
+                ))
+            }
+            "host.http.body_read" => {
+                let handle = params["handle"].as_str().unwrap();
+                let buf = self.http_dispatch_bodies.get_mut(handle);
+                match buf {
+                    Some(bytes) if !bytes.is_empty() => {
+                        let chunk = std::mem::take(bytes);
+                        Ok((json!({ "eof": false, "trailers": null }), chunk))
+                    }
+                    _ => Ok((json!({ "eof": true, "trailers": null }), Vec::new())),
+                }
+            }
+            "host.http.body_close" => {
+                let handle = params["handle"].as_str().unwrap();
+                self.http_dispatch_bodies.remove(handle);
+                Ok((json!({}), Vec::new()))
+            }
+            "host.http.body_write" => {
+                let handle = params["handle"].as_str().unwrap().to_owned();
+                if params["kind"] == "data" {
+                    self.http_dispatch_bodies
+                        .entry(handle)
+                        .or_default()
+                        .extend_from_slice(payload);
+                }
+                Ok((json!({}), Vec::new()))
+            }
+            other => panic!("unexpected callback {other}"),
+        }
+    }
+}
+
+struct Peer {
+    reader: ReadHalf<DuplexStream>,
+    writer: WriteHalf<DuplexStream>,
+    task: JoinHandle<()>,
+    next_id: u64,
+    budgets: ResolvedCallBudgets,
+}
+
+impl Peer {
+    async fn start(config: Value) -> Self {
+        let (host, transport) = tokio::io::duplex(4 * 1024 * 1024);
+        let (p_r, p_w) = tokio::io::split(transport);
+        let task = tokio::spawn(async move {
+            serve(p_r, p_w).await.unwrap();
+        });
+        let (reader, writer) = tokio::io::split(host);
+        let mut peer = Self {
+            reader,
+            writer,
+            task,
+            next_id: 0,
+            budgets: ResolvedCallBudgets::resolve(&Default::default()).unwrap(),
+        };
+        let m = manifest().unwrap();
+        peer.send(Frame::control(Message::Hello {
+            handshake: Handshake {
+                protocol_version: PROTOCOL_VERSION,
+                artifact_sha256: "a".repeat(64),
+                plugin_id: PLUGIN_ID.to_owned(),
+                instance_id: "inst-aeon-1".to_owned(),
+                generation: 1,
+                incarnation: "inc-1".to_owned(),
+                contributes: m.contributes,
+                configuration: config,
+            },
+        }))
+        .await;
+        let ready = peer.recv().await;
+        let Message::Ready { call_budgets, .. } = ready.message else {
+            panic!("expected Ready, got {:?}", ready.message);
+        };
+        peer.budgets = ResolvedCallBudgets::resolve(&call_budgets).unwrap();
+        peer
+    }
+
+    async fn send(&mut self, frame: Frame) {
+        write_frame(&mut self.writer, &frame).await.unwrap();
+    }
+
+    async fn recv(&mut self) -> Frame {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            read_frame(&mut self.reader),
+        )
+        .await
+        .expect("plugin rpc timeout")
+        .unwrap()
+    }
+
+    fn next_call_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id * 2 - 1
+    }
+
+    async fn call(
+        &mut self,
+        host: &mut FakeHost,
+        stage: Stage,
+        method: &str,
+        params: Value,
+        payload: Vec<u8>,
+    ) -> (Value, Vec<u8>, Vec<Vec<u8>>) {
+        let id = self.next_call_id();
+        let is_stream = stage == Stage::Upstream;
+        let ctx = CallContext {
+            request: None,
+            call_id: id,
+            instance_id: "inst-aeon-1".to_owned(),
+            generation: 1,
+            incarnation: "inc-1".to_owned(),
+            stage,
+            timeout_ms: u64::try_from(self.budgets.budget(stage).as_millis()).unwrap(),
+            resource_stream: is_stream,
+            resource_scope_id: format!("scope-{id}"),
+            request_id: None,
+            attempt_id: None,
+            account_id: None,
+            credential_revision: None,
+        };
+        self.send(Frame {
+            message: Message::Call {
+                id,
+                method: method.to_owned(),
+                context: ctx,
+                params,
+            },
+            payload,
+        })
+        .await;
+
+        if is_stream {
+            self.send(Frame::control(Message::Credit {
+                id,
+                bytes: 4 * 1024 * 1024,
+                frames: 256,
+            }))
+            .await;
+        }
+
+        let mut result_val = Value::Null;
+        let mut result_payload = Vec::new();
+        let mut stream_chunks = Vec::new();
+
+        loop {
+            let frame = self.recv().await;
+            match frame.message {
+                Message::Callback {
+                    id: cb_id,
+                    parent_id,
+                    method: cb_method,
+                    params: cb_params,
+                } => {
+                    assert_eq!(parent_id, id);
+                    match host.handle_callback(&cb_method, &cb_params, &frame.payload) {
+                        Ok((res, pl)) => {
+                            self.send(Frame {
+                                message: Message::Result {
+                                    id: cb_id,
+                                    result: res,
+                                },
+                                payload: pl,
+                            })
+                            .await;
+                        }
+                        Err(err) => {
+                            self.send(Frame::control(Message::Error {
+                                id: cb_id,
+                                error: err,
+                            }))
+                            .await;
+                        }
+                    }
+                }
+                Message::Suspend { .. } => {}
+                Message::Resume { id: sid, epoch } => {
+                    self.send(Frame::control(Message::Resumed { id: sid, epoch }))
+                        .await;
+                }
+                Message::CallbackConsumed { .. } => {}
+                Message::Result { id: rid, result } => {
+                    assert_eq!(rid, id);
+                    result_val = result;
+                    result_payload = frame.payload;
+                    if !is_stream {
+                        return (result_val, result_payload, stream_chunks);
+                    }
+                }
+                Message::Stream { id: sid, .. } => {
+                    assert_eq!(sid, id);
+                    stream_chunks.push(frame.payload);
+                }
+                Message::End { id: eid, error } => {
+                    assert_eq!(eid, id);
+                    if let Some(err) = error {
+                        panic!("RPC call {method} ended with error: {err:?}");
+                    }
+                    return (result_val, result_payload, stream_chunks);
+                }
+                Message::Error { id: eid, error } => {
+                    assert_eq!(eid, id);
+                    panic!("RPC call {method} returned Error: {error:?}");
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+    }
+
+    async fn shutdown(mut self) {
+        self.send(Frame::control(Message::Shutdown)).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.task).await;
+    }
+}
+
+#[tokio::test]
+async fn empty_group_config_registers_empty_adapter_and_catalog() {
+    let cfg = json!({ "groupIds": [] });
+    let mut host = FakeHost::new(cfg.clone());
+    host.add_account("a1", "oauth", true, "ready", &["grp_aeon"]);
+    let mut peer = Peer::start(cfg).await;
+
+    let (_, reg_bytes, _) = peer
+        .call(
+            &mut host,
+            Stage::Registration,
+            "upstream_adapter.register",
+            json!({}),
+            Vec::new(),
+        )
+        .await;
+    let reg: UpstreamAdapterRegistration = serde_json::from_slice(&reg_bytes).unwrap();
+    assert!(reg.adapters.is_empty());
+
+    let (_, cat_bytes, _) = peer
+        .call(
+            &mut host,
+            Stage::Registration,
+            "model_catalog.register",
+            json!({}),
+            Vec::new(),
+        )
+        .await;
+    let cat: ModelCatalogRegistrationV2 = serde_json::from_slice(&cat_bytes).unwrap();
+    assert!(cat.models.is_empty());
+
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn group_selection_registers_eligible_oauth_accounts_and_models_and_streams_aeon() {
+    let cfg = json!({
+        "groupIds": ["grp_aeon"],
+        "defaultEffort": "medium",
+        "defaultServiceTier": "",
+        "maxContextWindow": true,
+        "autoSyncGroups": true,
+        "syncGeneration": 0
+    });
+    let mut host = FakeHost::new(cfg.clone());
+    host.add_account("acct_ok", "oauth", true, "ready", &["grp_aeon"]);
+    host.add_account("acct_apikey", "api_key", true, "ready", &["grp_aeon"]);
+    host.add_account("acct_disabled", "oauth", false, "ready", &["grp_aeon"]);
+    host.add_account("acct_expired", "oauth", true, "expired", &["grp_aeon"]);
+    host.add_account("acct_other", "oauth", true, "ready", &["grp_other"]);
+
+    let mut peer = Peer::start(cfg).await;
+
+    // 1. 注册上游适配器
+    let (_, reg_bytes, _) = peer
+        .call(
+            &mut host,
+            Stage::Registration,
+            "upstream_adapter.register",
+            json!({}),
+            Vec::new(),
+        )
+        .await;
+    let reg: UpstreamAdapterRegistration = serde_json::from_slice(&reg_bytes).unwrap();
+    assert_eq!(reg.adapters.len(), 1);
+    assert_eq!(reg.adapters[0].provider, BuiltinProvider::OpenAi);
+    assert_eq!(reg.adapters[0].account_ids, vec!["acct_ok"]);
+    assert_eq!(reg.adapters[0].models.len(), 8);
+
+    // 2. 注册模型目录
+    let (_, cat_bytes, _) = peer
+        .call(
+            &mut host,
+            Stage::Registration,
+            "model_catalog.register",
+            json!({}),
+            Vec::new(),
+        )
+        .await;
+    let cat: ModelCatalogRegistrationV2 = serde_json::from_slice(&cat_bytes).unwrap();
+    assert_eq!(cat.models.len(), 8);
+    assert!(cat.models.iter().any(|m| m.id == "gpt-6.2-sol"));
+
+    // 3. 执行端到端流式推理（Prewarm -> Attach NDJSON -> AddUserMessage）
+    host.push_upstream_json(
+        200,
+        json!({ "result": { "thread": { "id": "thr_123" }, "serviceTier": { "string": "fast" } } }),
+    );
+    host.push_upstream_ndjson(&[
+        json!({ "result": { "notification": { "turnStarted": { "params": { "turn": { "id": "turn_1" } } } } } }),
+        json!({ "result": { "notification": { "itemReasoningSummaryTextDelta": { "params": { "turnId": "turn_1", "delta": "thinking..." } } } } }),
+        json!({ "result": { "notification": { "itemAgentMessageDelta": { "params": { "turnId": "turn_1", "delta": "Hello " } } } } }),
+        json!({ "result": { "notification": { "itemAgentMessageDelta": { "params": { "turnId": "turn_1", "delta": "Aeon!" } } } } }),
+        json!({ "result": { "notification": { "threadTokenUsageUpdated": { "params": { "turnId": "turn_1", "tokenUsage": { "modelContextWindow": 872000, "last": { "inputTokens": 120, "cachedInputTokens": 40, "outputTokens": 15, "reasoningOutputTokens": 5, "totalTokens": 135 } } } } } } }),
+        json!({ "result": { "notification": { "turnCompleted": { "params": { "turn": { "id": "turn_1", "status": "TURN_STATUS_COMPLETED" } } } } } }),
+    ]);
+    host.push_upstream_json(
+        200,
+        json!({ "result": { "turn": { "id": "turn_1" }, "admissionOutcome": "ADMITTED" } }),
+    );
+
+    let adapter_req = UpstreamAdapterRequest {
+        adapter_id: "codex-aeon".to_owned(),
+        provider: BuiltinProvider::OpenAi,
+        upstream_model: "gpt-6.2-sol".to_owned(),
+        client_key_id: "key_1".to_owned(),
+        account_id: "acct_ok".to_owned(),
+        credential_revision: 1,
+        protocol: "openai".to_owned(),
+        client_transport: "http_sse".to_owned(),
+        fast_mode: "enabled".to_owned(),
+        request_elapsed_ms: 5,
+        headers: Vec::new(),
+        continuation: None,
+    };
+    let req_body = serde_json::to_vec(&json!({
+        "model": "gpt-6.2-sol",
+        "input": "Say hello",
+        "stream": true
+    }))
+    .unwrap();
+    let encoded_req = adapter_req.encode(req_body).unwrap();
+
+    let (_, _, chunks) = peer
+        .call(
+            &mut host,
+            Stage::Upstream,
+            "upstream_adapter.execute",
+            json!({}),
+            encoded_req,
+        )
+        .await;
+
+    let decoded: Vec<UpstreamAdapterEvent> = chunks
+        .iter()
+        .map(|c| UpstreamAdapterEvent::decode(c).unwrap())
+        .collect();
+
+    assert!(decoded.iter().any(|e| {
+        e.event
+            .facts
+            .iter()
+            .any(|f| matches!(f, CanonicalEvent::Started { .. }))
+    }));
+    assert!(decoded.iter().any(|e| {
+        e.event.facts.iter().any(
+            |f| matches!(f, CanonicalEvent::ReasoningDelta { text, .. } if text == "thinking..."),
+        )
+    }));
+    let full_text: String = decoded
+        .iter()
+        .flat_map(|e| e.event.facts.iter())
+        .filter_map(|f| match f {
+            CanonicalEvent::TextDelta { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(full_text, "Hello Aeon!");
+
+    let last = decoded.last().unwrap();
+    assert!(last.event.facts.iter().any(|f| {
+        matches!(
+            f,
+            CanonicalEvent::Completed {
+                reason: FinishReason::Stop,
+                ..
+            }
+        )
+    }));
+    let cont = last
+        .continuation
+        .as_ref()
+        .expect("continuation should be present");
+    assert_eq!(cont.state["thread_id"], "thr_123");
+    if let Some(wire) = &last.event.wire {
+        match &wire.payload {
+            WirePayload::Json { event, data, .. } => {
+                assert_eq!(event.as_deref(), Some("response.completed"));
+                assert_eq!(data["response"]["output_text"], "Hello Aeon!");
+                assert_eq!(data["response"]["service_tier"], "fast");
+            }
+            _ => panic!("expected Json wire payload"),
+        }
+    } else {
+        panic!("expected wire event on completion");
+    }
+
+    // 4. 模拟新账号加入 grp_aeon，验证 maintenance 后台对账自动触发热重载
+    host.add_account("acct_new", "oauth", true, "ready", &["grp_aeon"]);
+    let _ = peer
+        .call(
+            &mut host,
+            Stage::Maintenance,
+            "plugin.reconcile",
+            json!({}),
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(host.instance_updates.len(), 1);
+    assert_eq!(
+        host.instance_updates[0]["instance"]["configuration"]["syncGeneration"],
+        1
+    );
+
+    // 5. 测试管理页面 API：GET api/status 与 POST api/config
+    let (status_res, status_payload, _) = peer
+        .call(
+            &mut host,
+            Stage::Management,
+            "management.handle",
+            json!({
+                "method": "GET",
+                "path": "api/status",
+                "query": "",
+                "content_type": null,
+                "headers": [],
+            }),
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(status_res["status"], 200);
+    let status_json: Value = serde_json::from_slice(&status_payload).unwrap();
+    assert_eq!(status_json["ok"], true);
+    assert_eq!(status_json["data"]["published"], true);
+    assert_eq!(status_json["data"]["groups"].as_array().unwrap().len(), 2);
+
+    let (save_res, save_payload, _) = peer
+        .call(
+            &mut host,
+            Stage::Management,
+            "management.handle",
+            json!({
+                "method": "POST",
+                "path": "api/config",
+                "query": "",
+                "content_type": "application/json",
+                "headers": [],
+            }),
+            serde_json::to_vec(&json!({
+                "groupIds": ["grp_aeon", "grp_other"],
+                "defaultEffort": "high",
+                "defaultServiceTier": "fast",
+                "maxContextWindow": true,
+                "autoSyncGroups": true,
+            }))
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(save_res["status"], 200);
+    let save_json: Value = serde_json::from_slice(&save_payload).unwrap();
+    assert_eq!(save_json["ok"], true);
+    assert_eq!(host.instance_updates.len(), 2);
+    assert_eq!(
+        host.instance_updates[1]["instance"]["configuration"]["groupIds"],
+        json!(["grp_aeon", "grp_other"])
+    );
+
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn tool_call_loop_and_scheduler_affinity_roundtrip() {
+    let cfg = json!({
+        "groupIds": ["grp_aeon"],
+        "defaultEffort": "medium",
+        "defaultServiceTier": "",
+        "maxContextWindow": true,
+        "autoSyncGroups": false,
+        "syncGeneration": 0
+    });
+    let mut host = FakeHost::new(cfg.clone());
+    host.add_account("acct_1", "oauth", true, "ready", &["grp_aeon"]);
+    host.add_account("acct_2", "oauth", true, "ready", &["grp_aeon"]);
+
+    let mut peer = Peer::start(cfg).await;
+    let _ = peer
+        .call(
+            &mut host,
+            Stage::Registration,
+            "upstream_adapter.register",
+            json!({}),
+            Vec::new(),
+        )
+        .await;
+
+    // Turn 1: 上游发起 local__exec_command 动态工具调用
+    host.push_upstream_json(
+        200,
+        json!({ "result": { "thread": { "id": "thr_tool_1" } } }),
+    );
+    host.push_upstream_ndjson(&[
+        json!({ "result": { "serverRequest": { "itemToolCall": { "id": { "integer": 99 }, "params": { "turnId": "turn_t1", "callId": "call_shell_1", "tool": "local__exec_command", "arguments": { "cmd": "ls -la" } } } } } }),
+    ]);
+    host.push_upstream_json(200, json!({ "result": { "turn": { "id": "turn_t1" } } }));
+
+    let req1 = UpstreamAdapterRequest {
+        adapter_id: "codex-aeon".to_owned(),
+        provider: BuiltinProvider::OpenAi,
+        upstream_model: "gpt-6.2-sol".to_owned(),
+        client_key_id: "key_1".to_owned(),
+        account_id: "acct_2".to_owned(),
+        credential_revision: 1,
+        protocol: "openai".to_owned(),
+        client_transport: "http_sse".to_owned(),
+        fast_mode: "default".to_owned(),
+        request_elapsed_ms: 0,
+        headers: Vec::new(),
+        continuation: None,
+    };
+    let body1 = serde_json::to_vec(&json!({
+        "model": "gpt-6.2-sol",
+        "tools": [{ "type": "function", "name": "exec_command", "parameters": { "type": "object" } }],
+        "input": "List files"
+    }))
+    .unwrap();
+    let (_, _, chunks1) = peer
+        .call(
+            &mut host,
+            Stage::Upstream,
+            "upstream_adapter.execute",
+            json!({}),
+            req1.encode(body1).unwrap(),
+        )
+        .await;
+    let decoded1: Vec<UpstreamAdapterEvent> = chunks1
+        .iter()
+        .map(|c| UpstreamAdapterEvent::decode(c).unwrap())
+        .collect();
+    // 确认 local__exec_command 被还原成 exec_command 且 finish_reason 为 ToolCall
+    assert!(decoded1.iter().any(|e| {
+        e.event.facts.iter().any(|f| {
+            matches!(f, CanonicalEvent::ToolCallDelta { id, name, .. } if id == "call_shell_1" && name.as_deref() == Some("exec_command"))
+        })
+    }));
+    assert!(decoded1.last().unwrap().event.facts.iter().any(|f| {
+        matches!(
+            f,
+            CanonicalEvent::Completed {
+                reason: FinishReason::ToolCall,
+                ..
+            }
+        )
+    }));
+
+    // Turn 2: 模拟 scheduler 选号：即使未带 continuation，通过 request_id 亲和（或直接测 scheduler）
+    // 先通过 middleware.handle 传入带 tool_call_id 的请求（仅验证不报错，直接测试 scheduler）
+    let sched_req = AccountScheduleRequest {
+        request_id: "req_turn2".to_owned(),
+        attempt_index: 0,
+        provider: "openai".to_owned(),
+        model: Some("gpt-6.2-sol".to_owned()),
+        candidates: vec![
+            AccountScheduleCandidate {
+                account_id: "acct_1".to_owned(),
+                session_bound: false,
+                role: AccountScheduleRole::Ordinary,
+                available: true,
+                weight: 100,
+                in_flight: 0,
+                maximum_concurrency: 5,
+                last_started_at_ms: None,
+                quota_reset_at_ms: None,
+                quota_remaining_rank: None,
+                failure_rate_basis_points: None,
+                first_output_latency_ms: None,
+            },
+            AccountScheduleCandidate {
+                account_id: "acct_2".to_owned(),
+                session_bound: false,
+                role: AccountScheduleRole::Ordinary,
+                available: true,
+                weight: 100,
+                in_flight: 0,
+                maximum_concurrency: 5,
+                last_started_at_ms: None,
+                quota_reset_at_ms: None,
+                quota_remaining_rank: None,
+                failure_rate_basis_points: None,
+                first_output_latency_ms: None,
+            },
+        ],
+    };
+    let (sched_val, _, _) = peer
+        .call(
+            &mut host,
+            Stage::Scheduling,
+            "policy.schedule_account",
+            serde_json::to_value(&sched_req).unwrap(),
+            Vec::new(),
+        )
+        .await;
+    let decision: AccountScheduleDecision = serde_json::from_value(sched_val).unwrap();
+    assert_eq!(decision, AccountScheduleDecision::Delegate);
+
+    // Turn 2 执行：带 function_call_output 回到 acct_2，应走 Path 1 (Attach + RespondServerRequest)
+    host.push_upstream_ndjson(&[
+        json!({ "result": { "notification": { "itemAgentMessageDelta": { "params": { "turnId": "turn_t1", "delta": "Done: Cargo.toml" } } } } }),
+        json!({ "result": { "notification": { "turnCompleted": { "params": { "turn": { "id": "turn_t1", "status": "TURN_STATUS_COMPLETED" } } } } } }),
+    ]);
+    host.push_upstream_json(200, json!({ "result": {} }));
+
+    let req2 = UpstreamAdapterRequest {
+        adapter_id: "codex-aeon".to_owned(),
+        provider: BuiltinProvider::OpenAi,
+        upstream_model: "gpt-6.2-sol".to_owned(),
+        client_key_id: "key_1".to_owned(),
+        account_id: "acct_2".to_owned(),
+        credential_revision: 1,
+        protocol: "openai".to_owned(),
+        client_transport: "http_sse".to_owned(),
+        fast_mode: "default".to_owned(),
+        request_elapsed_ms: 0,
+        headers: Vec::new(),
+        continuation: None,
+    };
+    let body2 = serde_json::to_vec(&json!({
+        "model": "gpt-6.2-sol",
+        "input": [
+            { "type": "function_call_output", "call_id": "call_shell_1", "output": "Cargo.toml" }
+        ]
+    }))
+    .unwrap();
+    let (_, _, chunks2) = peer
+        .call(
+            &mut host,
+            Stage::Upstream,
+            "upstream_adapter.execute",
+            json!({}),
+            req2.encode(body2).unwrap(),
+        )
+        .await;
+    let decoded2: Vec<UpstreamAdapterEvent> = chunks2
+        .iter()
+        .map(|c| UpstreamAdapterEvent::decode(c).unwrap())
+        .collect();
+    let text2: String = decoded2
+        .iter()
+        .flat_map(|e| e.event.facts.iter())
+        .filter_map(|f| match f {
+            CanonicalEvent::TextDelta { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text2, "Done: Cargo.toml");
+    // 确认 Path 1 确实调用了 RespondServerRequest，而不是重新 Prewarm
+    assert!(
+        host.upstream_seen
+            .iter()
+            .any(|(m, _)| m.ends_with("RespondServerRequest"))
+    );
+
+    peer.shutdown().await;
+}

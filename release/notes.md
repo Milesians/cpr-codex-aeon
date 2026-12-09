@@ -1,0 +1,10 @@
+# 发布说明
+
+## v0.1.0
+
+- 首次发布 `milesians.cpr-codex-aeon`（Codex Aeon 上游适配器）
+- 支持按 CPR 账号分组为 OpenAI OAuth 账号开启 Codex Cloud `aeon_child` 上游链路（`Prewarm` → `Attach` NDJSON → `AddUserMessage` / `RespondServerRequest`）
+- 原生发布 8 个 Aeon 模型目录（`gpt-6.2-sol`、`gpt-6.2-astra`、`gpt-6.1-terra`、`gpt-6.1-sol`、`gpt-6-sol`、`gpt-6-luna`、`gpt-6-astra`、`gpt-5.6-luna`），同时覆盖 `/v1/responses` 与 `/v1/chat/completions`
+- 支持 `previous_response_id` 持久化续接、无状态多轮会话线程复用、原生动态工具调用闭环（含 `local__` 云端内置工具冲突规避）以及多账号工具回传调度亲和
+- 支持后台 `maintenance` 自动跟踪分组内启用 OpenAI OAuth 账号变化并热更新注册
+- 提供极简管理页：一键勾选分组、查看生效账号与模型、配置默认思考/速度档位、在线探活账号连通性

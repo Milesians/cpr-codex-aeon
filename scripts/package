@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# 构建插件二进制与前端资源并打成 CPR 插件安装包（dist/*.tar.gz + .sha256）
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+target="${1:-$(rustc -vV | awk '/^host: / {print $2}')}"
+plugin_cli="${PLUGIN_CLI:-$PWD/.tools/bin/cpr-plugin}"
+if [ ! -x "$plugin_cli" ]; then
+  if [ -x "/home/huangtao/code/github/cpr-chatgpt-account-panel/.tools/bin/cpr-plugin" ]; then
+    plugin_cli="/home/huangtao/code/github/cpr-chatgpt-account-panel/.tools/bin/cpr-plugin"
+  elif command -v cpr-plugin >/dev/null 2>&1; then
+    plugin_cli="$(command -v cpr-plugin)"
+  else
+    echo "没有找到插件 CLI：请安装 codex-proxy-plugin-cli，或用 PLUGIN_CLI 指定" >&2
+    exit 1
+  fi
+fi
+case "$target" in
+  x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin) ;;
+  *) echo "不支持的目标平台：$target" >&2; exit 1 ;;
+esac
+
+glibc_floor="2.28"
+binary="backend/target/$target/release/cpr-codex-aeon"
+
+case "$target" in
+  *-linux-gnu)
+    if command -v cargo-zigbuild >/dev/null 2>&1; then
+      cargo zigbuild --release --locked --target "$target.$glibc_floor" --manifest-path backend/Cargo.toml
+    elif [ "${REQUIRE_GLIBC_FLOOR:-0}" = 1 ]; then
+      echo "没有 cargo-zigbuild，不能构建 glibc $glibc_floor 的发行包" >&2
+      exit 1
+    else
+      echo "警告：没有 cargo-zigbuild，用本机 glibc 构建，装到旧系统上可能启动失败" >&2
+      cargo build --release --locked --target "$target" --manifest-path backend/Cargo.toml
+    fi
+    if command -v objdump >/dev/null 2>&1; then
+      newest="$(objdump -T "$binary" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)"
+      if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "$glibc_floor" | sort -V | tail -1)" != "$glibc_floor" ]; then
+        if [ "${REQUIRE_GLIBC_FLOOR:-0}" = 1 ]; then
+          echo "二进制依赖 GLIBC_$newest，高于 $glibc_floor" >&2
+          exit 1
+        fi
+        echo "警告：二进制依赖 GLIBC_$newest，高于 $glibc_floor" >&2
+      fi
+    fi
+    ;;
+  *)
+    cargo build --release --target "$target" --manifest-path backend/Cargo.toml
+    ;;
+esac
+
+"$plugin_cli" package \
+  --manifest plugin.json \
+  --binary "$binary" \
+  --target "$target" \
+  --resource-map assets=assets \
+  --resource-map web=web \
+  --output-dir dist

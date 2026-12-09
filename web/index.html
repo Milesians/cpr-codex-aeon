@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Codex Aeon 上游适配器</title>
+  <link id="app-css" rel="stylesheet" href="app.css" />
+</head>
+<body>
+  <div class="page">
+    <header class="header">
+      <div class="header-main">
+        <h1>Codex Aeon 上游适配器</h1>
+        <p class="subtitle">
+          按 CPR 账号分组为 OpenAI OAuth 账号开启 Codex Cloud <code>aeon_child</code> 链路，
+          不影响这些账号继续服务原有的 Codex 模型。
+        </p>
+      </div>
+      <div class="header-actions">
+        <button id="btn-refresh" class="btn btn-secondary" type="button">刷新</button>
+        <button id="btn-sync" class="btn btn-secondary" type="button">立即同步</button>
+      </div>
+    </header>
+
+    <div id="banner" class="banner hidden" role="status"></div>
+
+    <section class="stats" id="stats-grid">
+      <div class="stat-card">
+        <div class="stat-label">服务状态</div>
+        <div class="stat-value" id="stat-published">-</div>
+        <div class="stat-hint" id="stat-published-hint">加载中...</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">已开启分组</div>
+        <div class="stat-value" id="stat-groups">-</div>
+        <div class="stat-hint" id="stat-groups-hint">按分组自动筛选 OAuth 账号</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">生效 OAuth 账号</div>
+        <div class="stat-value" id="stat-accounts">-</div>
+        <div class="stat-hint" id="stat-accounts-hint">总可用 OAuth: -</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">已发布模型</div>
+        <div class="stat-value" id="stat-models">-</div>
+        <div class="stat-hint">覆盖 /v1/responses 与 /v1/chat/completions</div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>按分组开启 Aeon 链路</h2>
+          <p class="panel-desc">勾选分组后点击「保存并生效」，CPR 会自动热重载并发布模型目录，无需重启服务。</p>
+        </div>
+        <button id="btn-save" class="btn btn-primary" type="button">保存并生效</button>
+      </div>
+
+      <div id="groups-list" class="groups-grid"></div>
+
+      <div class="settings-bar">
+        <label class="field">
+          <span>默认思考等级</span>
+          <select id="sel-effort">
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
+            <option value="max">max</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>默认速度档位</span>
+          <select id="sel-tier">
+            <option value="">跟随请求 / 分组 Fast 策略</option>
+            <option value="fast">fast</option>
+            <option value="flex">flex</option>
+            <option value="ultrafast">ultrafast</option>
+          </select>
+        </label>
+        <label class="check-field">
+          <input id="chk-max-ctx" type="checkbox" />
+          <span>启用 872k 扩展上下文窗口</span>
+        </label>
+        <label class="check-field">
+          <input id="chk-auto-sync" type="checkbox" />
+          <span>后台自动跟踪分组账号变化</span>
+        </label>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>当前生效账号</h2>
+          <p class="panel-desc">仅纳入已选分组内「已启用且状态正常的 OpenAI OAuth 账号」，走账号各自绑定的代理出口。</p>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>账号</th>
+              <th>套餐 / 状态</th>
+              <th>所属分组</th>
+              <th>连通性测试</th>
+            </tr>
+          </thead>
+          <tbody id="accounts-tbody">
+            <tr><td colspan="4" class="empty">加载中...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>Aeon 模型目录</h2>
+          <p class="panel-desc">至少有 1 个生效账号时，以下模型会自动发布到 CPR 的 <code>/v1/models</code>。</p>
+        </div>
+      </div>
+      <div id="models-grid" class="models-grid"></div>
+    </section>
+  </div>
+
+  <script id="app-js" src="app.js"></script>
+</body>
+</html>

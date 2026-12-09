@@ -1,0 +1,172 @@
+//! 经 `host.http.dispatch` 调用 CPR 管理接口：读取分组列表、热更新本插件实例配置
+
+use gateway_plugin_sdk::{
+    call::middleware::{MiddlewareHeader, http::Version},
+    client::{HostClient, HttpBody, HttpFrame, HttpRequest},
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+use crate::config::PluginConfig;
+
+const MAX_BODY: usize = 4 * 1024 * 1024;
+const TIMEOUT_MS: u64 = 20_000;
+const GROUPS_OPTIONS: &str = "/api/admin/account-groups/options";
+const PLUGIN_INSTANCES: &str = "/api/admin/plugins/instances";
+const PLUGIN_INSTANCES_UPDATE: &str = "/api/admin/plugins/instances/update";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountGroupOption {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub color: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct AdminEnvelope<T> {
+    #[serde(default)]
+    ok: bool,
+    data: Option<T>,
+    error: Option<AdminErrorBody>,
+}
+
+#[derive(Deserialize)]
+struct AdminErrorBody {
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstanceView {
+    id: String,
+    name: String,
+    artifact_sha256: String,
+    enabled: bool,
+    bindings: Value,
+    revision: u64,
+}
+
+async fn dispatch_json<T: DeserializeOwned>(
+    host: &HostClient,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> Result<T, String> {
+    let mut headers = vec![MiddlewareHeader {
+        name: "accept".to_owned(),
+        value: b"application/json".to_vec(),
+    }];
+    let http_body = match body {
+        Some(v) => {
+            headers.push(MiddlewareHeader {
+                name: "content-type".to_owned(),
+                value: b"application/json".to_vec(),
+            });
+            let bytes = serde_json::to_vec(&v).map_err(|e| format!("编码管理请求失败: {e}"))?;
+            HttpBody::from_bytes(bytes)
+        }
+        None => HttpBody::empty(),
+    };
+
+    let response = host
+        .dispatch_http(HttpRequest {
+            method: method.to_owned(),
+            uri: uri.to_owned(),
+            version: Version::Http11,
+            headers,
+            settings: Value::Null,
+            timeout_ms: Some(TIMEOUT_MS),
+            body: http_body,
+        })
+        .await
+        .map_err(|e| format!("调用 CPR 管理接口失败: {}", e.message))?;
+
+    let status = response.status;
+    let mut body_stream = response.body;
+    let mut raw = Vec::new();
+    while let Some(frame) = body_stream
+        .read()
+        .await
+        .map_err(|e| format!("读取管理接口响应失败: {}", e.message))?
+    {
+        if let HttpFrame::Data(chunk) = frame {
+            if raw.len() + chunk.len() > MAX_BODY {
+                let _ = body_stream.close().await;
+                return Err("管理接口响应超过 4 MiB 上限".to_owned());
+            }
+            raw.extend_from_slice(&chunk);
+        }
+    }
+
+    let env: AdminEnvelope<T> = serde_json::from_slice(&raw).map_err(|e| {
+        let preview: String = String::from_utf8_lossy(&raw).chars().take(200).collect();
+        format!("解析管理接口 JSON 失败 (HTTP {status}): {e} ({preview})")
+    })?;
+
+    if !(200..300).contains(&status) || !env.ok {
+        let msg = env
+            .error
+            .map(|e| e.message)
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| format!("CPR 管理接口返回 HTTP {status}"));
+        return Err(msg);
+    }
+
+    env.data
+        .ok_or_else(|| "CPR 管理接口未返回 data 字段".to_owned())
+}
+
+/// 读取 CPR 全部账号分组选项
+pub async fn list_account_groups(host: &HostClient) -> Result<Vec<AccountGroupOption>, String> {
+    let raw: Value = dispatch_json(host, "GET", GROUPS_OPTIONS, None).await?;
+    let list_val = raw
+        .get("items")
+        .or_else(|| raw.get("groups"))
+        .unwrap_or(&raw);
+    let mut groups: Vec<AccountGroupOption> =
+        serde_json::from_value(list_val.clone()).map_err(|e| format!("解析分组列表失败: {e}"))?;
+    groups.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    Ok(groups)
+}
+
+/// 读取当前插件实例并提交更新后的 `PluginConfig`，触发宿主原子热重载与重新注册
+pub async fn update_own_instance_config(
+    host: &HostClient,
+    instance_id: &str,
+    next_config: &PluginConfig,
+) -> Result<u64, String> {
+    let instances: Vec<InstanceView> = dispatch_json(host, "GET", PLUGIN_INSTANCES, None).await?;
+    let current = instances
+        .into_iter()
+        .find(|inst| inst.id == instance_id)
+        .ok_or_else(|| format!("未找到插件实例 {instance_id}"))?;
+
+    let payload = json!({
+        "id": current.id,
+        "instance": {
+            "name": current.name,
+            "artifactSha256": current.artifact_sha256,
+            "enabled": current.enabled,
+            "configuration": next_config.to_json_value(),
+            "bindings": current.bindings,
+            "expectedRevision": current.revision,
+        }
+    });
+
+    let updated: Value =
+        dispatch_json(host, "POST", PLUGIN_INSTANCES_UPDATE, Some(payload)).await?;
+    let rev = updated
+        .get("configRevision")
+        .and_then(Value::as_u64)
+        .unwrap_or(current.revision + 1);
+    Ok(rev)
+}
