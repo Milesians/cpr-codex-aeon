@@ -282,13 +282,19 @@ code {
   font-size: 13px;
 }
 
-.field select {
+.field select,
+.field input[type="text"] {
   background: var(--surface);
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 5px 8px;
   font-size: 13px;
+}
+
+.field input[type="text"] {
+  width: 170px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 .check-field {

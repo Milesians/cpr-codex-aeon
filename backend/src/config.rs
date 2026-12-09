@@ -5,13 +5,18 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::models::{normalize_effort, normalize_service_tier};
+use crate::models::{normalize_effort, normalize_service_tier, strip_configured_prefix};
+
+pub const DEFAULT_MODEL_PREFIX: &str = "aeon/";
+const MAX_MODEL_PREFIX_CHARS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginConfig {
     #[serde(default)]
     pub group_ids: Vec<String>,
+    #[serde(default = "default_model_prefix")]
+    pub model_prefix: String,
     #[serde(default = "default_effort")]
     pub default_effort: String,
     #[serde(default)]
@@ -22,6 +27,10 @@ pub struct PluginConfig {
     pub auto_sync_groups: bool,
     #[serde(default)]
     pub sync_generation: u64,
+}
+
+fn default_model_prefix() -> String {
+    DEFAULT_MODEL_PREFIX.to_owned()
 }
 
 fn default_effort() -> String {
@@ -36,6 +45,7 @@ impl Default for PluginConfig {
     fn default() -> Self {
         Self {
             group_ids: Vec::new(),
+            model_prefix: default_model_prefix(),
             default_effort: default_effort(),
             default_service_tier: String::new(),
             max_context_window: true,
@@ -66,10 +76,33 @@ impl PluginConfig {
                 Some(clean.to_owned())
             })
             .collect();
+        self.model_prefix = self
+            .model_prefix
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_MODEL_PREFIX_CHARS)
+            .collect();
         self.default_effort = normalize_effort(Some(&self.default_effort), "medium").to_owned();
         self.default_service_tier = normalize_service_tier(Some(&self.default_service_tier))
             .unwrap_or("")
             .to_owned();
+    }
+
+    /// 构造对外发布到 CPR 的公开模型名（例如 `aeon/gpt-6.2-sol`）
+    #[must_use]
+    pub fn public_model_id(&self, base_id: &str) -> String {
+        if self.model_prefix.is_empty() {
+            base_id.to_owned()
+        } else {
+            format!("{}{base_id}", self.model_prefix)
+        }
+    }
+
+    /// 去除对外前缀，还原发送给 Codex Cloud ASB 的上游模型名（例如 `gpt-6.2-sol`）
+    #[must_use]
+    pub fn strip_model_prefix<'a>(&self, raw: &'a str) -> &'a str {
+        strip_configured_prefix(raw, &self.model_prefix)
     }
 
     #[must_use]

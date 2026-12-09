@@ -9,7 +9,7 @@ use crate::models::{
     AEON_CLOUD_BASELINE_TOKENS, LOCAL_TOOL_ALIAS_PREFIX, MAX_TOOL_OUTPUT_CHARS,
     build_aliased_namespace_name, build_aliased_tool_name, get_max_model_context_window,
     get_model_context_window, is_cloud_builtin_namespace, is_cloud_builtin_tool, normalize_effort,
-    normalize_service_tier, strip_provider_prefix,
+    normalize_service_tier, strip_configured_prefix,
 };
 use crate::session::ToolMeta;
 
@@ -32,6 +32,7 @@ pub struct ToolResultInput {
 #[derive(Debug, Clone)]
 pub struct RequestDefaults {
     pub model: String,
+    pub model_prefix: String,
     pub default_effort: String,
     pub default_service_tier: Option<String>,
     pub host_fast_mode: Option<String>,
@@ -1181,7 +1182,7 @@ pub fn parse_responses_request(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&defaults.model);
-    let model = strip_provider_prefix(raw_model).to_owned();
+    let model = strip_configured_prefix(raw_model, &defaults.model_prefix).to_owned();
 
     let raw_effort = body
         .get("reasoning")
@@ -1656,7 +1657,7 @@ mod tests {
     #[test]
     fn parses_responses_with_tools_and_aliasing() {
         let body = json!({
-            "model": "gpt-6.2-sol",
+            "model": "aeon/gpt-6.2-sol",
             "instructions": "Be concise.",
             "reasoning": { "effort": "high" },
             "tools": [
@@ -1667,6 +1668,7 @@ mod tests {
         });
         let defaults = RequestDefaults {
             model: "gpt-6.2-sol".into(),
+            model_prefix: "aeon/".into(),
             default_effort: "medium".into(),
             default_service_tier: None,
             host_fast_mode: Some("enabled".into()),

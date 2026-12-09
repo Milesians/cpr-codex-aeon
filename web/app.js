@@ -54,6 +54,7 @@
   const groupsEl = document.getElementById("groups-list");
   const accountsTbody = document.getElementById("accounts-tbody");
   const modelsEl = document.getElementById("models-grid");
+  const inpPrefix = document.getElementById("inp-prefix");
   const selEffort = document.getElementById("sel-effort");
   const selTier = document.getElementById("sel-tier");
   const chkMaxCtx = document.getElementById("chk-max-ctx");
@@ -199,9 +200,11 @@
       div.className = "model-card";
       const ctx = maxCtx ? m.maxContextWindow : m.contextWindow;
       const ctxK = Math.round((ctx || 0) / 1000);
+      const upstreamHint =
+        m.upstreamId && m.upstreamId !== m.id ? ` · 上游 ${escapeHtml(m.upstreamId)}` : "";
       div.innerHTML = `
         <div class="model-id">${escapeHtml(m.id)}</div>
-        <div class="model-sub">${escapeHtml(m.displayName)} · ${ctxK}k 上下文 · 默认 ${escapeHtml(m.defaultEffort)}</div>
+        <div class="model-sub">${escapeHtml(m.displayName)}${upstreamHint} · ${ctxK}k 上下文 · 默认 ${escapeHtml(m.defaultEffort)}</div>
       `;
       modelsEl.appendChild(div);
     }
@@ -215,6 +218,8 @@
       for (const id of data.config?.groupIds || []) {
         selectedGroupIds.add(id);
       }
+      inpPrefix.value =
+        typeof data.config?.modelPrefix === "string" ? data.config.modelPrefix : "aeon/";
       selEffort.value = data.config?.defaultEffort || "medium";
       selTier.value = data.config?.defaultServiceTier || "";
       chkMaxCtx.checked = data.config?.maxContextWindow !== false;
@@ -243,6 +248,7 @@
     try {
       await apiRequest("POST", "api/config", {
         groupIds: Array.from(selectedGroupIds),
+        modelPrefix: inpPrefix.value.trim(),
         defaultEffort: selEffort.value,
         defaultServiceTier: selTier.value,
         maxContextWindow: chkMaxCtx.checked,

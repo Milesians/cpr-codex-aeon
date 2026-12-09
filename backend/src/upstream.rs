@@ -100,6 +100,10 @@ pub async fn register_upstream_adapter(
         json!(runtime.config.group_ids.len()),
     );
     fields.insert("account_count".to_owned(), json!(account_ids.len()));
+    fields.insert(
+        "model_prefix".to_owned(),
+        json!(runtime.config.model_prefix),
+    );
     host::log(&call.host, LogLevel::Info, "aeon.adapter.register", fields).await;
 
     if account_ids.is_empty() {
@@ -108,7 +112,10 @@ pub async fn register_upstream_adapter(
         }));
     }
 
-    let models: Vec<String> = DEFAULT_MODELS.iter().map(|m| m.id.to_owned()).collect();
+    let models: Vec<String> = DEFAULT_MODELS
+        .iter()
+        .map(|m| runtime.config.public_model_id(m.id))
+        .collect();
     let declaration = UpstreamAdapterDeclaration {
         id: ADAPTER_ID.to_owned(),
         provider: BuiltinProvider::OpenAi,
@@ -143,10 +150,11 @@ pub async fn register_model_catalog(
     }
 
     let max_ctx_enabled = runtime.config.max_context_window;
+    let has_prefix = !runtime.config.model_prefix.is_empty();
     let models = DEFAULT_MODELS
         .iter()
         .map(|spec| AdaptedModel {
-            id: spec.id.to_owned(),
+            id: runtime.config.public_model_id(spec.id),
             adapter_id: ADAPTER_ID.to_owned(),
             features: vec![
                 RequestFeature::Tools,
@@ -156,7 +164,11 @@ pub async fn register_model_catalog(
             ],
             max_output_tokens: Some(spec.max_output_tokens),
             presentation: ModelPresentation {
-                display_name: Some(spec.display_name.to_owned()),
+                display_name: Some(if has_prefix {
+                    format!("Aeon · {}", spec.display_name)
+                } else {
+                    spec.display_name.to_owned()
+                }),
                 description: Some("Codex Cloud Aeon 上游适配模型".to_owned()),
                 default_reasoning_effort: Some(spec.default_effort.to_owned()),
                 supported_reasoning_efforts: spec.efforts.iter().map(|e| (*e).to_owned()).collect(),
@@ -197,13 +209,24 @@ pub async fn execute_upstream_adapter(
         )
     })?;
 
+    let canonical_model = runtime
+        .config
+        .strip_model_prefix(&req.upstream_model)
+        .to_owned();
+    let public_model = if req.upstream_model.trim().is_empty() {
+        runtime.config.public_model_id(&canonical_model)
+    } else {
+        req.upstream_model.clone()
+    };
+
     let defaults = RequestDefaults {
-        model: req.upstream_model.clone(),
+        model: canonical_model.clone(),
+        model_prefix: runtime.config.model_prefix.clone(),
         default_effort: runtime.config.default_effort.clone(),
         default_service_tier: runtime.config.configured_service_tier().map(str::to_owned),
         host_fast_mode: Some(req.fast_mode.clone()),
         max_context_window: runtime.config.max_context_window,
-        observed_context_window: runtime.session.observed_context_window(&req.upstream_model),
+        observed_context_window: runtime.session.observed_context_window(&canonical_model),
     };
 
     let parsed = parse_responses_request(&body_json, &defaults)
@@ -227,10 +250,17 @@ pub async fn execute_upstream_adapter(
     let (sender, stream) = ResponseStream::channel(NonZeroUsize::new(32).expect("non-zero"));
     let session_for_save = Arc::clone(&runtime.session);
     let account_id_for_save = req.account_id;
+    let model_prefix_for_emit = runtime.config.model_prefix.clone();
 
     tokio::spawn(async move {
-        let mut emitter =
-            ResponsesStreamEmitter::new(&parsed, sender, session_for_save, account_id_for_save);
+        let mut emitter = ResponsesStreamEmitter::new(
+            &parsed,
+            public_model,
+            model_prefix_for_emit,
+            sender,
+            session_for_save,
+            account_id_for_save,
+        );
         while let Some(ev) = rx.recv().await {
             if !emitter.handle_event(ev).await {
                 break;
@@ -243,6 +273,8 @@ pub async fn execute_upstream_adapter(
 
 struct ResponsesStreamEmitter {
     parsed: ParsedRequest,
+    public_model: String,
+    model_prefix: String,
     sender: StreamSender,
     session: Arc<SessionManager>,
     account_id: String,
@@ -269,6 +301,8 @@ struct ResponsesStreamEmitter {
 impl ResponsesStreamEmitter {
     fn new(
         parsed: &ParsedRequest,
+        public_model: String,
+        model_prefix: String,
         sender: StreamSender,
         session: Arc<SessionManager>,
         account_id: String,
@@ -279,6 +313,8 @@ impl ResponsesStreamEmitter {
             .as_secs();
         Self {
             parsed: parsed.clone(),
+            public_model,
+            model_prefix,
             sender,
             session,
             account_id,
@@ -362,7 +398,7 @@ impl ResponsesStreamEmitter {
             "output_text": self.total_text,
             "parallel_tool_calls": true,
             "reasoning": {
-                "effort": clamp_effort_for_model(model, &self.parsed.effort),
+                "effort": clamp_effort_for_model(&self.parsed.model, &self.parsed.effort),
                 "summary": if self.reasoning_text.is_empty() { Value::Null } else { json!("auto") },
             },
             "service_tier": self.applied_service_tier.as_deref().unwrap_or("default"),
@@ -376,7 +412,7 @@ impl ResponsesStreamEmitter {
         }
         self.started = true;
         let initial =
-            self.build_response_object(&self.parsed.model, "in_progress", Vec::new(), None);
+            self.build_response_object(&self.public_model, "in_progress", Vec::new(), None);
         let seq0 = self.next_seq();
         let mut obs = ResponseObservation::new("http_sse");
         obs.status_code = Some(200);
@@ -386,7 +422,7 @@ impl ResponsesStreamEmitter {
         let mut ev0 = UpstreamAdapterEvent::new(ExecutionEvent {
             facts: vec![CanonicalEvent::Started {
                 id: self.resp_id.clone(),
-                model: Some(self.parsed.model.clone()),
+                model: Some(self.public_model.clone()),
             }],
             wire: Some(Self::wire_sse(
                 "response.created",
@@ -1062,14 +1098,21 @@ impl ResponsesStreamEmitter {
                 } else {
                     FinishReason::ToolCall
                 };
+                let public_effective_model = if self.model_prefix.is_empty()
+                    || effective_model.starts_with(&self.model_prefix)
+                {
+                    effective_model.clone()
+                } else {
+                    format!("{}{}", self.model_prefix, effective_model)
+                };
                 facts.push(CanonicalEvent::Completed {
                     id: self.resp_id.clone(),
-                    model: Some(effective_model.clone()),
+                    model: Some(public_effective_model.clone()),
                     reason,
                 });
 
                 let done_resp = self.build_response_object(
-                    &effective_model,
+                    &public_effective_model,
                     "completed",
                     self.output_items.clone(),
                     usage.as_ref(),

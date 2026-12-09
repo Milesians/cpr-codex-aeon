@@ -3,8 +3,8 @@
   "name": "cpr-codex-aeon",
   "displayName": "Codex Aeon 上游适配器",
   "publisher": "milesians",
-  "version": "0.1.2",
-  "description": "按 CPR 分组为 OpenAI OAuth 账号开启 Codex Cloud Aeon（aeon_child）上游链路，原生发布 Aeon 模型目录并支持多轮会话与工具调用闭环",
+  "version": "0.1.3",
+  "description": "按 CPR 分组为 OpenAI OAuth 账号开启 Codex Cloud Aeon（aeon_child）上游链路，默认以 aeon/ 前缀原生发布模型目录并支持多轮会话与工具调用闭环",
   "license": "MIT",
   "author": "Milesians",
   "engines": {
@@ -40,6 +40,13 @@
           "maxLength": 128
         },
         "default": []
+      },
+      "modelPrefix": {
+        "type": "string",
+        "title": "对外模型名前缀",
+        "description": "发布到 CPR 的模型名前缀（默认 aeon/，调用时填 aeon/gpt-6.2-sol），与原生同名模型严格隔离，确保请求一定进入 Aeon 链路；发往 Codex Cloud 时自动去除前缀。留空则不加前缀",
+        "maxLength": 64,
+        "default": "aeon/"
       },
       "defaultEffort": {
         "type": "string",

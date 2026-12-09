@@ -43,7 +43,7 @@
       <div class="stat-card">
         <div class="stat-label">已发布模型</div>
         <div class="stat-value" id="stat-models">-</div>
-        <div class="stat-hint">覆盖 /v1/responses 与 /v1/chat/completions</div>
+        <div class="stat-hint">优先通过 /v1/responses 调用</div>
       </div>
     </section>
 
@@ -59,6 +59,10 @@
       <div id="groups-list" class="groups-grid"></div>
 
       <div class="settings-bar">
+        <label class="field">
+          <span>模型前缀</span>
+          <input id="inp-prefix" type="text" maxlength="64" placeholder="aeon/（留空不加前缀）" />
+        </label>
         <label class="field">
           <span>默认思考等级</span>
           <select id="sel-effort">
@@ -117,7 +121,7 @@
       <div class="panel-header">
         <div>
           <h2>Aeon 模型目录</h2>
-          <p class="panel-desc">至少有 1 个生效账号时，以下模型会自动发布到 CPR 的 <code>/v1/models</code>。</p>
+          <p class="panel-desc">至少有 1 个生效账号时，以下模型名会自动发布到 CPR 的 <code>/v1/models</code>；带前缀可与原生同名模型严格隔离，发往 Codex Cloud 时自动去除前缀。</p>
         </div>
       </div>
       <div id="models-grid" class="models-grid"></div>

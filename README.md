@@ -6,26 +6,25 @@
 
 ## 核心特性
 
-- **按分组开启、互不干扰**：在插件管理页勾选一个或多个 CPR 账号分组，分组内所有启用且健康的 OpenAI OAuth 账号自动接入 Aeon 链路；这些账号在请求原有 Codex 模型时仍走原生链路，两边共用。
+- **带前缀严格分流、与原生模型互不冲突**：默认以 `aeon/` 前缀发布 8 个 Aeon 模型（可在管理页修改或留空），调用 `aeon/gpt-6.2-sol` 时 CPR 仅从已选分组的 OAuth 账号中调度并强制进入 Aeon 链路；调用原生 `gpt-6.2-sol` 仍走普通链路，同一把 Client Key 可同时调用两边。
 - **后台自动跟踪分组变化**：`maintenance` 定时对账，当你在 CPR 里往已选分组加号、移号或启停账号时，自动触发实例热重注册，无需手动重启 CPR。
-- **原生多协议双通**：通过 `upstream_adapter` v5（`protocol: "openai"`）+ `model_catalog` v2 发布 8 个 Aeon 模型，CPR 宿主自动同时覆盖 `/v1/responses`（HTTP / WebSocket）与 `/v1/chat/completions`。
+- **原生接入 CPR Responses 链路**：通过 `upstream_adapter` v5（`protocol: "openai"`）+ `model_catalog` v2 发布模型，优先通过 `/v1/responses` 调用。
 - **完整复用 CPR 基础设施**：选号、并发租约、OAuth 令牌刷新与注入、每账号独立代理出口、Client Key 限额与账本计费全部由宿主负责。
 - **多轮会话与工具调用闭环**：
   - 支持 `previous_response_id` 持久化续接（`UpstreamContinuation`）与无状态多轮会话线程复用；
-  - 原生动态工具调用闭环（`Prewarm.dynamicTools` + `itemToolCall` 250ms 并行聚合 + `RespondServerRequest` 续接），自动给与云端内置沙箱工具重名的客户端工具加 `local__` 别名防遮蔽；
-  - 通过轻量只读 `request` 中间件 + `scheduler` v4 将工具结果回传请求优先选回挂起云端 turn 的原账号。
-- **可视化管理页**：勾选分组、设置默认思考/速度档位与 872k 上下文开关、查看生效账号与模型目录、一键对单个账号执行 `DiscoveryService/ListModels` 实时连通性探活。
+  - 原生动态工具调用闭环（`Prewarm.dynamicTools` + `itemToolCall` 250ms 并行聚合 + `RespondServerRequest` 续接），自动给与云端内置沙箱工具重名的客户端工具加 `local__` 别名防遮蔽。
+- **可视化管理页**：勾选分组、配置模型前缀与默认思考/速度档位、查看生效账号与模型目录、一键对单个账号执行 `DiscoveryService/ListModels` 实时连通性探活。
 
-## 发布的 Aeon 模型
+## 发布的 Aeon 模型（默认前缀 `aeon/`）
 
-- `gpt-6.2-sol`（默认 500k / 扩展 872k）
-- `gpt-6.2-astra`（默认 272k / 扩展 872k）
-- `gpt-6.1-terra`（默认 500k / 扩展 872k）
-- `gpt-6.1-sol`（默认 500k / 扩展 872k）
-- `gpt-6-sol`（默认 272k / 扩展 872k）
-- `gpt-6-luna`（默认 272k / 扩展 872k）
-- `gpt-6-astra`（默认 272k / 扩展 872k）
-- `gpt-5.6-luna`（默认 272k / 扩展 872k）
+- `aeon/gpt-6.2-sol`（默认 500k / 扩展 872k）
+- `aeon/gpt-6.2-astra`（默认 272k / 扩展 872k）
+- `aeon/gpt-6.1-terra`（默认 500k / 扩展 872k）
+- `aeon/gpt-6.1-sol`（默认 500k / 扩展 872k）
+- `aeon/gpt-6-sol`（默认 272k / 扩展 872k）
+- `aeon/gpt-6-luna`（默认 272k / 扩展 872k）
+- `aeon/gpt-6-astra`（默认 272k / 扩展 872k）
+- `aeon/gpt-5.6-luna`（默认 272k / 扩展 872k）
 
 ## 测试与打包
 

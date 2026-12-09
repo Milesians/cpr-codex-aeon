@@ -100,6 +100,8 @@ struct UpdateConfigInput {
     #[serde(default)]
     group_ids: Vec<String>,
     #[serde(default)]
+    model_prefix: Option<String>,
+    #[serde(default)]
     default_effort: Option<String>,
     #[serde(default)]
     default_service_tier: Option<String>,
@@ -166,6 +168,22 @@ async fn handle_status(
 
     let needs_resync = resolution.active_account_ids != registered_ids;
     let published = !registered_ids.is_empty();
+    let models_view: Vec<Value> = DEFAULT_MODELS
+        .iter()
+        .map(|spec| {
+            json!({
+                "id": runtime.config.public_model_id(spec.id),
+                "upstreamId": spec.id,
+                "displayName": spec.display_name,
+                "contextWindow": spec.context_window,
+                "maxContextWindow": spec.max_context_window,
+                "maxOutputTokens": spec.max_output_tokens,
+                "defaultEffort": spec.default_effort,
+                "efforts": spec.efforts,
+                "imageInput": spec.image_input,
+            })
+        })
+        .collect();
 
     ok_reply(json!({
         "config": runtime.config,
@@ -176,7 +194,7 @@ async fn handle_status(
         "totalEligibleOAuth": resolution.total_eligible_oauth,
         "groups": groups,
         "activeAccounts": resolution.active_accounts,
-        "models": DEFAULT_MODELS,
+        "models": models_view,
         "sync": sync_snapshot,
     }))
 }
@@ -192,6 +210,9 @@ async fn handle_update_config(
 
     let mut next = PluginConfig {
         group_ids: input.group_ids,
+        model_prefix: input
+            .model_prefix
+            .unwrap_or_else(|| runtime.config.model_prefix.clone()),
         default_effort: input
             .default_effort
             .unwrap_or_else(|| runtime.config.default_effort.clone()),

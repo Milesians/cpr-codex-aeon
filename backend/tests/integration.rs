@@ -534,8 +534,14 @@ async fn group_selection_registers_eligible_oauth_accounts_and_models_and_stream
     assert_eq!(reg.adapters[0].provider, BuiltinProvider::OpenAi);
     assert_eq!(reg.adapters[0].account_ids, vec!["acct_ok"]);
     assert_eq!(reg.adapters[0].models.len(), 8);
+    assert!(
+        reg.adapters[0]
+            .models
+            .iter()
+            .any(|m| m == "aeon/gpt-6.2-sol")
+    );
 
-    // 2. 注册模型目录
+    // 2. 注册模型目录（默认带 aeon/ 前缀，与原生同名模型严格隔离）
     let (_, cat_bytes, _) = peer
         .call(
             &mut host,
@@ -547,7 +553,7 @@ async fn group_selection_registers_eligible_oauth_accounts_and_models_and_stream
         .await;
     let cat: ModelCatalogRegistrationV2 = serde_json::from_slice(&cat_bytes).unwrap();
     assert_eq!(cat.models.len(), 8);
-    assert!(cat.models.iter().any(|m| m.id == "gpt-6.2-sol"));
+    assert!(cat.models.iter().any(|m| m.id == "aeon/gpt-6.2-sol"));
 
     // 3. 执行端到端流式推理（Prewarm -> Attach NDJSON -> AddUserMessage）
     host.push_upstream_json(
@@ -570,7 +576,7 @@ async fn group_selection_registers_eligible_oauth_accounts_and_models_and_stream
     let adapter_req = UpstreamAdapterRequest {
         adapter_id: "codex-aeon".to_owned(),
         provider: BuiltinProvider::OpenAi,
-        upstream_model: "gpt-6.2-sol".to_owned(),
+        upstream_model: "aeon/gpt-6.2-sol".to_owned(),
         client_key_id: "key_1".to_owned(),
         account_id: "acct_ok".to_owned(),
         credential_revision: 1,
@@ -582,7 +588,7 @@ async fn group_selection_registers_eligible_oauth_accounts_and_models_and_stream
         continuation: None,
     };
     let req_body = serde_json::to_vec(&json!({
-        "model": "gpt-6.2-sol",
+        "model": "aeon/gpt-6.2-sol",
         "input": "Say hello",
         "stream": true
     }))
@@ -644,6 +650,7 @@ async fn group_selection_registers_eligible_oauth_accounts_and_models_and_stream
         match &wire.payload {
             WirePayload::Json { event, data, .. } => {
                 assert_eq!(event.as_deref(), Some("response.completed"));
+                assert_eq!(data["response"]["model"], "aeon/gpt-6.2-sol");
                 assert_eq!(data["response"]["output_text"], "Hello Aeon!");
                 assert_eq!(data["response"]["service_tier"], "fast");
             }
@@ -652,6 +659,20 @@ async fn group_selection_registers_eligible_oauth_accounts_and_models_and_stream
     } else {
         panic!("expected wire event on completion");
     }
+
+    // 确认发给 Codex Cloud ASB 的 Prewarm 和 AddUserMessage 已去除 aeon/ 前缀
+    let prewarm = host
+        .upstream_seen
+        .iter()
+        .find(|(m, _)| m.ends_with("/Prewarm"))
+        .expect("expected Prewarm RPC");
+    assert_eq!(prewarm.1["request"]["model"], "gpt-6.2-sol");
+    let add_msg = host
+        .upstream_seen
+        .iter()
+        .find(|(m, _)| m.ends_with("/AddUserMessage"))
+        .expect("expected AddUserMessage RPC");
+    assert_eq!(add_msg.1["request"]["model"], "gpt-6.2-sol");
 
     // 4. 模拟新账号加入 grp_aeon，验证 maintenance 后台对账自动触发热重载
     host.add_account("acct_new", "oauth", true, "ready", &["grp_aeon"]);
@@ -691,6 +712,11 @@ async fn group_selection_registers_eligible_oauth_accounts_and_models_and_stream
     assert_eq!(status_json["ok"], true);
     assert_eq!(status_json["data"]["published"], true);
     assert_eq!(status_json["data"]["groups"].as_array().unwrap().len(), 2);
+    assert_eq!(status_json["data"]["models"][0]["id"], "aeon/gpt-6.2-sol");
+    assert_eq!(
+        status_json["data"]["models"][0]["upstreamId"],
+        "gpt-6.2-sol"
+    );
 
     let (save_res, save_payload, _) = peer
         .call(
@@ -706,6 +732,7 @@ async fn group_selection_registers_eligible_oauth_accounts_and_models_and_stream
             }),
             serde_json::to_vec(&json!({
                 "groupIds": ["grp_aeon", "grp_other"],
+                "modelPrefix": "cloud/",
                 "defaultEffort": "high",
                 "defaultServiceTier": "fast",
                 "maxContextWindow": true,
@@ -721,6 +748,10 @@ async fn group_selection_registers_eligible_oauth_accounts_and_models_and_stream
     assert_eq!(
         host.instance_updates[1]["instance"]["configuration"]["groupIds"],
         json!(["grp_aeon", "grp_other"])
+    );
+    assert_eq!(
+        host.instance_updates[1]["instance"]["configuration"]["modelPrefix"],
+        json!("cloud/")
     );
 
     peer.shutdown().await;
@@ -764,7 +795,7 @@ async fn tool_call_loop_and_scheduler_affinity_roundtrip() {
     let req1 = UpstreamAdapterRequest {
         adapter_id: "codex-aeon".to_owned(),
         provider: BuiltinProvider::OpenAi,
-        upstream_model: "gpt-6.2-sol".to_owned(),
+        upstream_model: "aeon/gpt-6.2-sol".to_owned(),
         client_key_id: "key_1".to_owned(),
         account_id: "acct_2".to_owned(),
         credential_revision: 1,
@@ -776,7 +807,7 @@ async fn tool_call_loop_and_scheduler_affinity_roundtrip() {
         continuation: None,
     };
     let body1 = serde_json::to_vec(&json!({
-        "model": "gpt-6.2-sol",
+        "model": "aeon/gpt-6.2-sol",
         "tools": [{ "type": "function", "name": "exec_command", "parameters": { "type": "object" } }],
         "input": "List files"
     }))
@@ -820,7 +851,7 @@ async fn tool_call_loop_and_scheduler_affinity_roundtrip() {
     let req2 = UpstreamAdapterRequest {
         adapter_id: "codex-aeon".to_owned(),
         provider: BuiltinProvider::OpenAi,
-        upstream_model: "gpt-6.2-sol".to_owned(),
+        upstream_model: "aeon/gpt-6.2-sol".to_owned(),
         client_key_id: "key_1".to_owned(),
         account_id: "acct_2".to_owned(),
         credential_revision: 1,
@@ -832,7 +863,7 @@ async fn tool_call_loop_and_scheduler_affinity_roundtrip() {
         continuation: None,
     };
     let body2 = serde_json::to_vec(&json!({
-        "model": "gpt-6.2-sol",
+        "model": "aeon/gpt-6.2-sol",
         "input": [
             { "type": "function_call_output", "call_id": "call_shell_1", "output": "Cargo.toml" }
         ]

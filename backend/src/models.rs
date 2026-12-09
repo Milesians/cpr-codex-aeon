@@ -178,10 +178,32 @@ pub fn is_aeon_model(id: &str) -> bool {
 #[must_use]
 pub fn strip_provider_prefix(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("codex-aeon/") {
-        rest.trim()
+    for prefix in ["codex-aeon/", "aeon/"] {
+        if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, prefix) {
+            return rest.trim();
+        }
+    }
+    trimmed
+}
+
+#[must_use]
+pub fn strip_configured_prefix<'a>(raw: &'a str, configured_prefix: &str) -> &'a str {
+    let trimmed = raw.trim();
+    let prefix = configured_prefix.trim();
+    if !prefix.is_empty()
+        && let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, prefix)
+    {
+        return rest.trim();
+    }
+    strip_provider_prefix(trimmed)
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = input.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&input[prefix.len()..])
     } else {
-        trimmed
+        None
     }
 }
 
