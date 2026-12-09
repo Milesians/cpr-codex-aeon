@@ -52,8 +52,6 @@ pub fn build_plugin(
     let rt_register = Arc::clone(&runtime);
     let rt_execute = Arc::clone(&runtime);
     let rt_catalog = Arc::clone(&runtime);
-    let rt_schedule = Arc::clone(&runtime);
-    let rt_middleware = Arc::clone(&runtime);
     let rt_mgmt = Arc::clone(&runtime);
     let rt_reconcile = Arc::clone(&runtime);
 
@@ -69,14 +67,6 @@ pub fn build_plugin(
         .on(methods::MODEL_CATALOG_REGISTER_V2, move |call| {
             let rt = Arc::clone(&rt_catalog);
             async move { upstream::register_model_catalog(rt, call).await }
-        })?
-        .on(methods::SCHEDULE_ACCOUNT, move |call| {
-            let rt = Arc::clone(&rt_schedule);
-            async move { upstream::schedule_account(rt, call).await }
-        })?
-        .middleware(move |call| {
-            let rt = Arc::clone(&rt_middleware);
-            async move { upstream::handle_request_middleware(rt, call).await }
         })?
         .management(management::registration(), move |call| {
             let rt = Arc::clone(&rt_mgmt);

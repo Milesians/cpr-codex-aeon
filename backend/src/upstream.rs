@@ -15,14 +15,13 @@ use gateway_plugin_sdk::{
             CanonicalEvent, ContentKind, ExecutionEvent, FinishReason, Usage, WireEvent,
             WirePayload, facts::ResponseObservation,
         },
-        policy::{AccountScheduleDecision, AccountScheduleRequest},
         upstream_adapter::{
             BuiltinProvider, ContinuationScope, UpstreamAdapterDeclaration, UpstreamAdapterEvent,
             UpstreamAdapterRegistration, UpstreamAdapterRequest, UpstreamContinuation,
             UpstreamPath, UpstreamPathPurpose, UpstreamTransport,
         },
     },
-    client::{Empty, RequestCall, ResponseStream, StreamSender, TypedCall, TypedReply},
+    client::{Empty, ResponseStream, StreamSender, TypedCall, TypedReply},
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -32,12 +31,12 @@ use crate::config::PluginConfig;
 use crate::groups::resolve_group_accounts;
 use crate::host;
 use crate::models::{
-    ADAPTER_ID, ASB_BASE_URL, ASB_GRPC_PATH, DEFAULT_MODELS, clamp_effort_for_model, is_aeon_model,
+    ADAPTER_ID, ASB_BASE_URL, ASB_GRPC_PATH, DEFAULT_MODELS, clamp_effort_for_model,
 };
 use crate::session::{AeonUsage, SessionManager};
 use crate::translator::{
     ParsedRequest, RequestDefaults, ResolvedToolCall, compute_completed_thread_hash,
-    extract_trailing_tool_call_ids, parse_responses_request,
+    parse_responses_request,
 };
 
 const OPENAI_PROTOCOL: &str = "openai";
@@ -183,50 +182,6 @@ pub async fn register_model_catalog(
         aliases: Vec::new(),
         models,
     }))
-}
-
-/// `middleware`（`request` 阶段）：仅在模型属于 Aeon 时只读扫描尾部 `call_id` 写入调度提示，1:1 透传
-pub async fn handle_request_middleware(
-    runtime: Arc<AeonRuntime>,
-    call: RequestCall,
-) -> Result<gateway_plugin_sdk::client::MiddlewareResponse, PluginFault> {
-    let is_target_model = call
-        .request
-        .head
-        .model
-        .as_deref()
-        .is_some_and(is_aeon_model);
-    if is_target_model && !call.request.head.body_omitted && !call.request.body.is_empty() {
-        let call_ids = extract_trailing_tool_call_ids(&call.request.body);
-        if !call_ids.is_empty() {
-            runtime
-                .session
-                .record_request_hint_from_call_ids(&call.request.head.request_id, &call_ids);
-        }
-    }
-    call.next.run(call.request).await
-}
-
-/// `policy.schedule_account`：将工具调用回传请求优先选回挂起云端 turn 的原账号
-pub async fn schedule_account(
-    runtime: Arc<AeonRuntime>,
-    call: TypedCall<AccountScheduleRequest>,
-) -> Result<TypedReply<AccountScheduleDecision>, PluginFault> {
-    let req = &call.request;
-    if req.provider != "openai" || !req.model.as_deref().is_some_and(is_aeon_model) {
-        return Ok(TypedReply::new(AccountScheduleDecision::Delegate));
-    }
-    if let Some(preferred) = runtime.session.take_request_hint(&req.request_id)
-        && req
-            .candidates
-            .iter()
-            .any(|c| c.account_id == preferred && c.available)
-    {
-        return Ok(TypedReply::new(AccountScheduleDecision::Pick {
-            account_id: preferred,
-        }));
-    }
-    Ok(TypedReply::new(AccountScheduleDecision::Delegate))
 }
 
 /// `upstream_adapter.execute`：执行 Aeon 流并将结果编码为 CPR `UpstreamAdapterEvent` 响应流

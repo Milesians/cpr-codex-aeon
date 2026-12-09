@@ -1,5 +1,10 @@
 # 发布说明
 
+## v0.1.2
+
+- 移除全局 `middleware`（`request` 阶段）和 `scheduler` 能力声明，彻底避免插件默认绑定全站普通模型请求并拷贝大请求正文导致的网关卡顿与阻塞；现在插件仅在命中已发布的 8 个 Aeon 模型时介入，对所有普通 Codex/OpenAI 请求零经过、零延迟
+- 将插件进程切换为多线程 Tokio Runtime，提升多路并发 Aeon 流式响应吞吐
+
 ## v0.1.1
 
 - 修复调用 CPR 管理接口（`/api/admin/account-groups/options`、`/api/admin/plugins/instances`）时响应信封解析与 CPR 真实 `{ code: 200, message, data }` 格式不一致，导致管理页加载分组报 502 的问题

@@ -9,10 +9,6 @@ use gateway_plugin_sdk::{
     call::{
         catalog::ModelCatalogRegistrationV2,
         model::{CanonicalEvent, FinishReason, WirePayload},
-        policy::{
-            AccountScheduleCandidate, AccountScheduleDecision, AccountScheduleRequest,
-            AccountScheduleRole,
-        },
         upstream_adapter::{
             BuiltinProvider, UpstreamAdapterEvent, UpstreamAdapterRegistration,
             UpstreamAdapterRequest,
@@ -813,56 +809,6 @@ async fn tool_call_loop_and_scheduler_affinity_roundtrip() {
             }
         )
     }));
-
-    // Turn 2: 模拟 scheduler 选号：即使未带 continuation，通过 request_id 亲和（或直接测 scheduler）
-    // 先通过 middleware.handle 传入带 tool_call_id 的请求（仅验证不报错，直接测试 scheduler）
-    let sched_req = AccountScheduleRequest {
-        request_id: "req_turn2".to_owned(),
-        attempt_index: 0,
-        provider: "openai".to_owned(),
-        model: Some("gpt-6.2-sol".to_owned()),
-        candidates: vec![
-            AccountScheduleCandidate {
-                account_id: "acct_1".to_owned(),
-                session_bound: false,
-                role: AccountScheduleRole::Ordinary,
-                available: true,
-                weight: 100,
-                in_flight: 0,
-                maximum_concurrency: 5,
-                last_started_at_ms: None,
-                quota_reset_at_ms: None,
-                quota_remaining_rank: None,
-                failure_rate_basis_points: None,
-                first_output_latency_ms: None,
-            },
-            AccountScheduleCandidate {
-                account_id: "acct_2".to_owned(),
-                session_bound: false,
-                role: AccountScheduleRole::Ordinary,
-                available: true,
-                weight: 100,
-                in_flight: 0,
-                maximum_concurrency: 5,
-                last_started_at_ms: None,
-                quota_reset_at_ms: None,
-                quota_remaining_rank: None,
-                failure_rate_basis_points: None,
-                first_output_latency_ms: None,
-            },
-        ],
-    };
-    let (sched_val, _, _) = peer
-        .call(
-            &mut host,
-            Stage::Scheduling,
-            "policy.schedule_account",
-            serde_json::to_value(&sched_req).unwrap(),
-            Vec::new(),
-        )
-        .await;
-    let decision: AccountScheduleDecision = serde_json::from_value(sched_val).unwrap();
-    assert_eq!(decision, AccountScheduleDecision::Delegate);
 
     // Turn 2 执行：带 function_call_output 回到 acct_2，应走 Path 1 (Attach + RespondServerRequest)
     host.push_upstream_ndjson(&[
