@@ -168,8 +168,49 @@ fn parse_retry_after_ms(headers: &[(String, Vec<u8>)]) -> Option<u64> {
     }
 }
 
+fn json_as_u64(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    if let Some(n) = v.as_i64() {
+        return u64::try_from(n).ok();
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if let Ok(n) = trimmed.parse::<u64>() {
+            return Some(n);
+        }
+        if let Ok(f) = trimmed.parse::<f64>()
+            && f.is_finite()
+            && f >= 0.0
+        {
+            return Some(f as u64);
+        }
+    }
+    if let Some(f) = v.as_f64()
+        && f.is_finite()
+        && f >= 0.0
+    {
+        return Some(f as u64);
+    }
+    None
+}
+
+fn json_as_i64(v: &Value) -> Option<i64> {
+    if let Some(n) = v.as_i64() {
+        return Some(n);
+    }
+    if let Some(n) = v.as_u64() {
+        return i64::try_from(n).ok();
+    }
+    if let Some(s) = v.as_str() {
+        return s.trim().parse::<i64>().ok();
+    }
+    None
+}
+
 fn map_grpc_code_to_http(val: &Value) -> Option<u16> {
-    if let Some(n) = val.as_i64() {
+    if let Some(n) = json_as_i64(val) {
         return Some(match n {
             3 => 400,
             5 => 404,
@@ -282,7 +323,7 @@ fn parse_embedded_error(raw: &str) -> Option<EmbeddedError> {
     let raw_status = obj
         .get("status")
         .or_else(|| inner.get("status"))
-        .and_then(Value::as_u64)
+        .and_then(json_as_u64)
         .and_then(|s| u16::try_from(s).ok())
         .filter(|s| (400..600).contains(s));
     let error_type = inner
@@ -372,11 +413,11 @@ fn extract_server_request_id(id_val: Option<&Value>) -> String {
     if let Some(s) = v.as_str() {
         return s.to_owned();
     }
-    if let Some(n) = v.as_i64() {
+    if let Some(n) = json_as_i64(v) {
         return n.to_string();
     }
     if let Some(obj) = v.as_object() {
-        if let Some(n) = obj.get("integer").and_then(Value::as_i64) {
+        if let Some(n) = obj.get("integer").and_then(json_as_i64) {
             return n.to_string();
         }
         if let Some(s) = obj.get("string").and_then(Value::as_str) {
@@ -1123,37 +1164,46 @@ async fn pump_attach_stream(
             if let Some(mcw) = p
                 .get("tokenUsage")
                 .and_then(|t| t.get("modelContextWindow"))
-                .and_then(Value::as_u64)
+                .and_then(json_as_u64)
                 && mcw > 0
             {
                 session
                     .record_context_window(rerouted_model.as_deref().unwrap_or(&parsed.model), mcw);
             }
-            if let Some(last) = p
+            let usage_bucket = p
                 .get("tokenUsage")
                 .and_then(|t| t.get("last"))
                 .and_then(Value::as_object)
-            {
-                let input_tokens = last.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
-                let output_tokens = last
-                    .get("outputTokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let cached = last
+                .or_else(|| {
+                    if prior_usage.is_none() {
+                        p.get("tokenUsage")
+                            .and_then(|t| t.get("total"))
+                            .and_then(Value::as_object)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(last) = usage_bucket {
+                // Proto3 JSON 将 int64 编码为字符串（如 "1234"），同时兼容数字与字符串格式
+                let input_tokens = last.get("inputTokens").and_then(json_as_u64).unwrap_or(0);
+                let output_tokens = last.get("outputTokens").and_then(json_as_u64).unwrap_or(0);
+                let raw_cached = last
                     .get("cachedInputTokens")
-                    .and_then(Value::as_u64)
+                    .and_then(json_as_u64)
                     .unwrap_or(0);
-                let cache_write = last
+                let raw_cache_write = last
                     .get("cacheWriteInputTokens")
-                    .and_then(Value::as_u64)
+                    .and_then(json_as_u64)
                     .unwrap_or(0);
+                let cached = raw_cached.min(input_tokens);
+                let cache_write = raw_cache_write.min(input_tokens.saturating_sub(cached));
                 let reasoning = last
                     .get("reasoningOutputTokens")
-                    .and_then(Value::as_u64)
+                    .and_then(json_as_u64)
                     .unwrap_or(0);
                 let total = last
                     .get("totalTokens")
-                    .and_then(Value::as_u64)
+                    .and_then(json_as_u64)
                     .filter(|&v| v > 0)
                     .unwrap_or(input_tokens + output_tokens);
                 let candidate = AeonUsage {

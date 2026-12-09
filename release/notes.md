@@ -1,5 +1,10 @@
 # 发布说明
 
+## v0.1.5
+
+- 修复 Codex Cloud ASB（Proto3 JSON）将 `int64` Token 计数字段序列化为字符串（如 `"120"`）时，原 `Value::as_u64()` 解析返回 `None` 导致 `inputTokens` / `outputTokens` / `cachedInputTokens` / `modelContextWindow` 全落为 `0`、CPR 账本不计费（显示 `$0 / 0 token`）的问题
+- 同步兼容字符串/数字解析 `serverRequest.id.integer` 与错误状态码，并对 `cachedInputTokens` / `cacheWriteInputTokens` 做 `<= inputTokens` 边界保护，避免被 CPR 计费校验丢弃
+
 ## v0.1.4
 
 - 修复在 CPR `v3.62.0` 中 `生效 OAuth 账号` 始终为 `0`、分组卡片下 `可用 OAuth` 始终为 `0` 的根因：CPR 的 `host.data.accounts.list`（Postgres `list_plugin_accounts`）未加载账号分组关联，返回的 `group_ids` 恒为空；现改由 `/api/admin/accounts?provider=openai` 分页读取真实分组归属（失败时仍回退 `host.data.accounts.list`），勾选分组后即可正确纳入全部可用 OAuth 账号并注册 Aeon 适配器与模型目录

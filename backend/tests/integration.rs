@@ -594,7 +594,7 @@ async fn group_selection_registers_eligible_oauth_accounts_and_models_and_stream
         json!({ "result": { "notification": { "itemReasoningSummaryTextDelta": { "params": { "turnId": "turn_1", "delta": "thinking..." } } } } }),
         json!({ "result": { "notification": { "itemAgentMessageDelta": { "params": { "turnId": "turn_1", "delta": "Hello " } } } } }),
         json!({ "result": { "notification": { "itemAgentMessageDelta": { "params": { "turnId": "turn_1", "delta": "Aeon!" } } } } }),
-        json!({ "result": { "notification": { "threadTokenUsageUpdated": { "params": { "turnId": "turn_1", "tokenUsage": { "modelContextWindow": 872000, "last": { "inputTokens": 120, "cachedInputTokens": 40, "outputTokens": 15, "reasoningOutputTokens": 5, "totalTokens": 135 } } } } } } }),
+        json!({ "result": { "notification": { "threadTokenUsageUpdated": { "params": { "turnId": "turn_1", "tokenUsage": { "modelContextWindow": "872000", "last": { "inputTokens": "120", "cachedInputTokens": "40", "outputTokens": "15", "reasoningOutputTokens": "5", "totalTokens": "135" } } } } } } }),
         json!({ "result": { "notification": { "turnCompleted": { "params": { "turn": { "id": "turn_1", "status": "TURN_STATUS_COMPLETED" } } } } } }),
     ]);
     host.push_upstream_json(
@@ -661,6 +661,17 @@ async fn group_selection_registers_eligible_oauth_accounts_and_models_and_stream
     assert_eq!(full_text, "Hello Aeon!");
 
     let last = decoded.last().unwrap();
+    assert!(last.event.facts.iter().any(|f| {
+        matches!(
+            f,
+            CanonicalEvent::Usage { usage }
+                if usage.input_tokens == Some(120)
+                    && usage.cached_tokens == Some(40)
+                    && usage.output_tokens == Some(15)
+                    && usage.reasoning_tokens == Some(5)
+                    && usage.total_tokens == Some(135)
+        )
+    }));
     assert!(last.event.facts.iter().any(|f| {
         matches!(
             f,
@@ -817,7 +828,7 @@ async fn tool_call_loop_and_scheduler_affinity_roundtrip() {
         json!({ "result": { "thread": { "id": "thr_tool_1" } } }),
     );
     host.push_upstream_ndjson(&[
-        json!({ "result": { "serverRequest": { "itemToolCall": { "id": { "integer": 99 }, "params": { "turnId": "turn_t1", "callId": "call_shell_1", "tool": "local__exec_command", "arguments": { "cmd": "ls -la" } } } } } }),
+        json!({ "result": { "serverRequest": { "itemToolCall": { "id": { "integer": "99" }, "params": { "turnId": "turn_t1", "callId": "call_shell_1", "tool": "local__exec_command", "arguments": { "cmd": "ls -la" } } } } } }),
     ]);
     host.push_upstream_json(200, json!({ "result": { "turn": { "id": "turn_t1" } } }));
 
