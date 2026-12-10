@@ -1,5 +1,11 @@
 # 发布说明
 
+## v0.2.1
+
+- **新增零计费模式开关（`zeroUsage`，默认关闭）**：
+  - 在配置与管理页新增「零计费模式（Token 全部归零）」选项；开启后，走本 Aeon 渠道的所有请求无论上游实际消耗多少 Token，对 CPR 账本（`CanonicalEvent::Usage`）与对外 SSE `response.completed.usage` 均统一上报全 0（`input_tokens` / `cached_tokens` / `output_tokens` / `reasoning_tokens` / `total_tokens` 全为 `0`），使 CPR 与下游网关（如 `sub2api`）均按 `0 费用` 结算
+  - 内部多轮会话上下文窗口追踪与历史去重仍保留真实用量，不影响上下文预算与多轮续接稳定性
+
 ## v0.2.0
 
 - **修复账号连通性探活（`POST api/probe`）必败的根因**：

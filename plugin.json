@@ -3,7 +3,7 @@
   "name": "cpr-codex-aeon",
   "displayName": "Codex Aeon 上游适配器",
   "publisher": "milesians",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "按 CPR 分组为 OpenAI OAuth 账号开启 Codex Cloud Aeon（aeon_child）上游链路，默认以 aeon/ 前缀原生发布模型目录并支持多轮会话与工具调用闭环",
   "license": "MIT",
   "author": "Milesians",
@@ -78,6 +78,12 @@
         "type": "boolean",
         "title": "启用 Standby 后台预热池",
         "description": "流式输出期间为相同请求签名并发预热 1 个备用云端线程（TTL 4 分钟），加速下一轮独立请求的首字响应；默认关闭",
+        "default": false
+      },
+      "zeroUsage": {
+        "type": "boolean",
+        "title": "零计费模式（Token 全部归零）",
+        "description": "开启后，走本 Aeon 渠道的所有请求在响应与 CPR 账本中均上报 0 Token（input/cached/output/reasoning/total 全为 0），实现 CPR 与下游网关零计费；默认关闭",
         "default": false
       },
       "extraModels": {

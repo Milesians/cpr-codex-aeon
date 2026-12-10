@@ -32,6 +32,8 @@ pub struct PluginConfig {
     #[serde(default)]
     pub standby_prewarm: bool,
     #[serde(default)]
+    pub zero_usage: bool,
+    #[serde(default)]
     pub extra_models: Vec<CustomAeonModel>,
     #[serde(default)]
     pub sync_generation: u64,
@@ -59,6 +61,7 @@ impl Default for PluginConfig {
             max_context_window: true,
             auto_sync_groups: true,
             standby_prewarm: false,
+            zero_usage: false,
             extra_models: Vec::new(),
             sync_generation: 0,
         }

@@ -267,6 +267,7 @@ pub async fn execute_upstream_adapter(
     let session_for_save = Arc::clone(&runtime.session);
     let account_id_for_save = req.account_id;
     let model_prefix_for_emit = runtime.config.model_prefix.clone();
+    let zero_usage = runtime.config.zero_usage;
     let emitter_cancel = call.cancellation;
 
     tokio::spawn(async move {
@@ -274,6 +275,7 @@ pub async fn execute_upstream_adapter(
             &parsed,
             public_model,
             model_prefix_for_emit,
+            zero_usage,
             sender,
             session_for_save,
             account_id_for_save,
@@ -301,6 +303,7 @@ struct ResponsesStreamEmitter {
     parsed: ParsedRequest,
     public_model: String,
     model_prefix: String,
+    zero_usage: bool,
     sender: StreamSender,
     session: Arc<SessionManager>,
     account_id: String,
@@ -329,6 +332,7 @@ impl ResponsesStreamEmitter {
         parsed: &ParsedRequest,
         public_model: String,
         model_prefix: String,
+        zero_usage: bool,
         sender: StreamSender,
         session: Arc<SessionManager>,
         account_id: String,
@@ -341,6 +345,7 @@ impl ResponsesStreamEmitter {
             parsed: parsed.clone(),
             public_model,
             model_prefix,
+            zero_usage,
             sender,
             session,
             account_id,
@@ -1024,6 +1029,9 @@ impl ResponsesStreamEmitter {
                 self.emit_tool_call(&tc).await
             }
             AeonEvent::Usage(u) => {
+                if self.zero_usage {
+                    return true;
+                }
                 if !self.ensure_started().await {
                     return false;
                 }
@@ -1113,8 +1121,13 @@ impl ResponsesStreamEmitter {
                     );
                 }
 
+                let reported_usage = if self.zero_usage {
+                    Some(AeonUsage::default())
+                } else {
+                    usage.clone()
+                };
                 let mut facts = Vec::new();
-                if let Some(u) = usage.as_ref() {
+                if let Some(u) = reported_usage.as_ref() {
                     facts.push(CanonicalEvent::Usage {
                         usage: to_sdk_usage(u),
                     });
@@ -1141,7 +1154,7 @@ impl ResponsesStreamEmitter {
                     &public_effective_model,
                     "completed",
                     self.output_items.clone(),
-                    usage.as_ref(),
+                    reported_usage.as_ref(),
                 );
                 let seq = self.next_seq();
                 let mut completed_ev = UpstreamAdapterEvent::new(ExecutionEvent {

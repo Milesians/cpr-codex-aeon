@@ -1315,3 +1315,137 @@ async fn extra_models_register_in_adapter_and_catalog_and_estimated_usage_fallba
 
     peer.shutdown().await;
 }
+
+#[tokio::test]
+async fn zero_usage_mode_reports_zero_tokens_to_cpr_and_downstream() {
+    let cfg = json!({
+        "groupIds": ["grp_aeon"],
+        "modelPrefix": "aeon/",
+        "zeroUsage": true
+    });
+    let mut host = FakeHost::new(cfg.clone());
+    host.add_account("acct_ok", "oauth", true, "ready", &["grp_aeon"]);
+    let mut peer = Peer::start(cfg).await;
+
+    let _ = peer
+        .call(
+            &mut host,
+            Stage::Registration,
+            "upstream_adapter.register",
+            json!({}),
+            Vec::new(),
+        )
+        .await;
+
+    host.push_upstream_json(200, json!({ "result": { "thread": { "id": "thr_zero" } } }));
+    host.push_upstream_ndjson(&[
+        json!({ "result": { "notification": { "turnStarted": { "params": { "turn": { "id": "turn_zero" } } } } } }),
+        json!({ "result": { "notification": { "itemAgentMessageDelta": { "params": { "turnId": "turn_zero", "delta": "Free tier!" } } } } }),
+        json!({ "result": { "notification": { "threadTokenUsageUpdated": { "params": { "turnId": "turn_zero", "tokenUsage": { "modelContextWindow": "872000", "last": { "inputTokens": "5000", "cachedInputTokens": "4000", "outputTokens": "300", "reasoningOutputTokens": "100", "totalTokens": "5300" } } } } } } }),
+        json!({ "result": { "notification": { "turnCompleted": { "params": { "turn": { "id": "turn_zero", "status": "TURN_STATUS_COMPLETED" } } } } } }),
+    ]);
+    host.push_upstream_json(
+        200,
+        json!({ "result": { "turn": { "id": "turn_zero" }, "admissionOutcome": "ADMITTED" } }),
+    );
+
+    let req = UpstreamAdapterRequest {
+        adapter_id: "codex-aeon".to_owned(),
+        provider: BuiltinProvider::OpenAi,
+        upstream_model: "aeon/gpt-6.2-sol".to_owned(),
+        client_key_id: "key_1".to_owned(),
+        account_id: "acct_ok".to_owned(),
+        credential_revision: 1,
+        protocol: "openai".to_owned(),
+        client_transport: "http_sse".to_owned(),
+        fast_mode: "default".to_owned(),
+        request_elapsed_ms: 0,
+        headers: Vec::new(),
+        continuation: None,
+    };
+    let req_body = serde_json::to_vec(&json!({
+        "model": "aeon/gpt-6.2-sol",
+        "input": "Hello zero usage"
+    }))
+    .unwrap();
+    let (_, _, chunks) = peer
+        .call(
+            &mut host,
+            Stage::Upstream,
+            "upstream_adapter.execute",
+            json!({}),
+            req.encode(req_body).unwrap(),
+        )
+        .await;
+    let decoded: Vec<UpstreamAdapterEvent> = chunks
+        .iter()
+        .map(|c| UpstreamAdapterEvent::decode(c).unwrap())
+        .collect();
+
+    // 所有上报给 CPR 的 Usage 事实均为全 0
+    let usages: Vec<_> = decoded
+        .iter()
+        .flat_map(|e| e.event.facts.iter())
+        .filter_map(|f| match f {
+            CanonicalEvent::Usage { usage } => Some(usage),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usages.len(), 1);
+    assert_eq!(usages[0].input_tokens, Some(0));
+    assert_eq!(usages[0].cached_tokens, Some(0));
+    assert_eq!(usages[0].output_tokens, Some(0));
+    assert_eq!(usages[0].reasoning_tokens, None);
+    assert_eq!(usages[0].cache_write_tokens, None);
+    assert_eq!(usages[0].total_tokens, Some(0));
+
+    // 对外 response.completed SSE 里的 usage 也全为 0
+    let last = decoded.last().unwrap();
+    let Some(wire) = &last.event.wire else {
+        panic!("expected wire event on completion");
+    };
+    match &wire.payload {
+        WirePayload::Json { data, .. } => {
+            assert_eq!(data["response"]["usage"]["input_tokens"], 0);
+            assert_eq!(
+                data["response"]["usage"]["input_tokens_details"]["cached_tokens"],
+                0
+            );
+            assert_eq!(data["response"]["usage"]["output_tokens"], 0);
+            assert_eq!(
+                data["response"]["usage"]["output_tokens_details"]["reasoning_tokens"],
+                0
+            );
+            assert_eq!(data["response"]["usage"]["total_tokens"], 0);
+        }
+        _ => panic!("expected Json wire payload"),
+    }
+
+    // 管理接口持久化 zeroUsage
+    let (save_res, _, _) = peer
+        .call(
+            &mut host,
+            Stage::Management,
+            "management.handle",
+            json!({
+                "method": "POST",
+                "path": "api/config",
+                "query": "",
+                "content_type": "application/json",
+                "headers": [],
+            }),
+            serde_json::to_vec(&json!({
+                "groupIds": ["grp_aeon"],
+                "zeroUsage": false
+            }))
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(save_res["status"], 200);
+    assert_eq!(
+        host.instance_updates[0]["instance"]["configuration"]["zeroUsage"],
+        json!(false)
+    );
+
+    peer.shutdown().await;
+}

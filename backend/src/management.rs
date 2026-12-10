@@ -115,6 +115,8 @@ struct UpdateConfigInput {
     #[serde(default)]
     standby_prewarm: Option<bool>,
     #[serde(default)]
+    zero_usage: Option<bool>,
+    #[serde(default)]
     extra_models: Option<Vec<CustomAeonModel>>,
 }
 
@@ -239,6 +241,7 @@ async fn handle_update_config(
         standby_prewarm: input
             .standby_prewarm
             .unwrap_or(runtime.config.standby_prewarm),
+        zero_usage: input.zero_usage.unwrap_or(runtime.config.zero_usage),
         extra_models: input
             .extra_models
             .unwrap_or_else(|| runtime.config.extra_models.clone()),

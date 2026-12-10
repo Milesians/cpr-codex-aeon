@@ -16,7 +16,7 @@
   - 支持 `previous_response_id` 持久化续接（`UpstreamContinuation`）与无状态多轮会话线程复用；
   - 原生动态工具调用闭环（`Prewarm.dynamicTools` + `itemToolCall` 250ms 并行聚合 + `RespondServerRequest` 续接），自动给与云端内置沙箱工具重名的客户端工具加 `local__` 别名防遮蔽；
   - **多账号缓存亲和建议**：若分组内有多个 OAuth 账号，建议客户端在 `/v1/responses` 请求中携带 `prompt_cache_key` 或 `session_id`（Codex CLI / sub2api 默认自带），CPR 会自动将同一会话固定路由到原账号，大幅提升云端会话线程与 Prompt Cache 命中率。
-- **可视化管理页**：勾选分组、配置模型前缀 / 默认思考与速度档位 / Standby 预热池 / 扩展模型清单、一键批量连通性探活（含耗时与新模型发现）、复制对外模型名。
+- **可视化管理页**：勾选分组、配置模型前缀 / 默认思考与速度档位 / Standby 预热池 / 零计费模式（`zeroUsage`，可将走本渠道的 Token 全部归零以实现 0 费用）/ 扩展模型清单、一键批量连通性探活（含耗时与新模型发现）、复制对外模型名。
 
 ## 发布的 Aeon 模型（默认前缀 `aeon/`）
 

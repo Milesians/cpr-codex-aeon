@@ -43,7 +43,7 @@
       <div class="stat-card">
         <div class="stat-label">已发布模型</div>
         <div class="stat-value" id="stat-models">-</div>
-        <div class="stat-hint">走 /v1/responses 协议</div>
+        <div class="stat-hint" id="stat-models-hint">走 /v1/responses 协议</div>
       </div>
     </section>
 
@@ -93,6 +93,10 @@
         <label class="check-field" title="流式输出期间并发预热 1 个备用云端线程（TTL 4 分钟），加速下一轮独立请求的首字响应">
           <input id="chk-standby-prewarm" type="checkbox" />
           <span>启用 Standby 预热池</span>
+        </label>
+        <label class="check-field" title="开启后走本渠道的所有请求均上报 0 Token，CPR 与下游网关（如 sub2api）均计 0 费用">
+          <input id="chk-zero-usage" type="checkbox" />
+          <span>零计费模式（Token 全部归零）</span>
         </label>
       </div>
 

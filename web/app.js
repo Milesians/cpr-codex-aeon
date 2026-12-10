@@ -62,6 +62,7 @@
   const chkMaxCtx = document.getElementById("chk-max-ctx");
   const chkAutoSync = document.getElementById("chk-auto-sync");
   const chkStandbyPrewarm = document.getElementById("chk-standby-prewarm");
+  const chkZeroUsage = document.getElementById("chk-zero-usage");
   const inpExtraModelId = document.getElementById("inp-extra-model-id");
   const inpExtraModelName = document.getElementById("inp-extra-model-name");
   const btnAddExtraModel = document.getElementById("btn-add-extra-model");
@@ -223,6 +224,13 @@
     document.getElementById("stat-models").textContent = data.published
       ? String((data.models || []).length)
       : "0";
+    const modelsHint = document.getElementById("stat-models-hint");
+    if (modelsHint) {
+      modelsHint.textContent =
+        data.config?.zeroUsage === true
+          ? "走 /v1/responses · 已开启零计费"
+          : "走 /v1/responses 协议";
+    }
   }
 
   function renderGroups(groups) {
@@ -393,6 +401,7 @@
       chkMaxCtx.checked = data.config?.maxContextWindow !== false;
       chkAutoSync.checked = data.config?.autoSyncGroups !== false;
       chkStandbyPrewarm.checked = data.config?.standbyPrewarm === true;
+      chkZeroUsage.checked = data.config?.zeroUsage === true;
 
       renderStats(data);
       renderGroups(data.groups || []);
@@ -476,6 +485,7 @@
         maxContextWindow: chkMaxCtx.checked,
         autoSyncGroups: chkAutoSync.checked,
         standbyPrewarm: chkStandbyPrewarm.checked,
+        zeroUsage: chkZeroUsage.checked,
         extraModels,
       });
       showBanner("ok", "已保存并触发热重载，正在刷新状态...");
