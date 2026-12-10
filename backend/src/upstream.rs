@@ -38,6 +38,121 @@ use crate::translator::{
 };
 
 const OPENAI_PROTOCOL: &str = "openai";
+/// 单次 delta 切片上限（远低于 CPR 256 KiB 流信用窗口，同时兼容 CanonicalEvent + WireEvent 双份编码）
+const MAX_DELTA_CHUNK_BYTES: usize = 32 * 1024;
+/// 单个 `UpstreamAdapterEvent` 编码后的安全字节上限（CPR 宿主响应流信用窗口上限为 256 KiB）
+const MAX_SAFE_EVENT_BYTES: usize = 220 * 1024;
+/// `UpstreamContinuation` 序列化安全上限（CPR 宿主 `attach_continuation` 硬上限为 32 KiB）
+const MAX_CONTINUATION_BYTES: usize = 28 * 1024;
+
+fn split_utf8_chunks(s: &str, max_bytes: usize) -> Vec<&str> {
+    if s.is_empty() || s.len() <= max_bytes {
+        return vec![s];
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < s.len() {
+        let mut end = (start + max_bytes).min(s.len());
+        while end > start && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            // 极端容错：至少推进 1 个 Unicode 字符
+            end = s[start..]
+                .chars()
+                .next()
+                .map_or(s.len(), |c| start + c.len_utf8());
+        }
+        chunks.push(&s[start..end]);
+        start = end;
+    }
+    chunks
+}
+
+fn compact_output_items_for_summary(items: &[Value]) -> Vec<Value> {
+    items
+        .iter()
+        .map(|item| {
+            let Some(obj) = item.as_object() else {
+                return item.clone();
+            };
+            let mut copy = obj.clone();
+            let ty = copy.get("type").and_then(Value::as_str).unwrap_or("");
+            match ty {
+                "message" => {
+                    copy.insert("content".to_owned(), json!([]));
+                }
+                "reasoning" => {
+                    copy.insert("summary".to_owned(), json!([]));
+                }
+                "function_call"
+                    if copy
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.len() > 16 * 1024) =>
+                {
+                    copy.insert("arguments".to_owned(), Value::String(String::new()));
+                }
+                "custom_tool_call"
+                    if copy
+                        .get("input")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.len() > 16 * 1024) =>
+                {
+                    copy.insert("input".to_owned(), Value::String(String::new()));
+                }
+                _ => {}
+            }
+            Value::Object(copy)
+        })
+        .collect()
+}
+
+fn pack_bounded_continuation(
+    resp_id: &str,
+    mut payload: ContinuationPayload,
+) -> Option<UpstreamContinuation> {
+    if let Some(pending) = payload.pending.as_mut() {
+        // 仅保留非默认映射（custom 工具或加过别名/命名空间），显著缩小持久化续接载荷
+        pending.tool_meta_map.retain(|wire_key, meta| {
+            meta.kind != "function"
+                || wire_key != &meta.original_name
+                || !meta.original_namespace.is_empty()
+        });
+    }
+    let try_build = |p: &ContinuationPayload| -> Option<UpstreamContinuation> {
+        let Ok(Value::Object(state)) = serde_json::to_value(p) else {
+            return None;
+        };
+        let cont = UpstreamContinuation {
+            scope: ContinuationScope::Persisted,
+            upstream_response_id: resp_id.to_owned(),
+            state,
+        };
+        serde_json::to_vec(&cont)
+            .ok()
+            .filter(|bytes| bytes.len() <= MAX_CONTINUATION_BYTES)
+            .map(|_| cont)
+    };
+    if let Some(cont) = try_build(&payload) {
+        return Some(cont);
+    }
+    if let Some(pending) = payload.pending.as_mut()
+        && !pending.tool_meta_map.is_empty()
+    {
+        pending.tool_meta_map.clear();
+        if let Some(cont) = try_build(&payload) {
+            return Some(cont);
+        }
+    }
+    if payload.pending.is_some() {
+        payload.pending = None;
+        if let Some(cont) = try_build(&payload) {
+            return Some(cont);
+        }
+    }
+    None
+}
 
 /// 进程内共享的注册快照与会话状态
 pub struct AeonRuntime {
@@ -383,6 +498,17 @@ impl ResponsesStreamEmitter {
         self.sender.send(bytes).await.is_ok()
     }
 
+    /// 对纯 wire 汇总帧（`.done` 等）执行 256 KiB 窗口保护：超限时跳过冗余汇总帧，避免中断整条流
+    async fn emit_wire_if_bounded(&self, msg: UpstreamAdapterEvent) -> bool {
+        let Ok(bytes) = msg.encode() else {
+            return true;
+        };
+        if bytes.len() > MAX_SAFE_EVENT_BYTES {
+            return true;
+        }
+        self.sender.send(bytes).await.is_ok()
+    }
+
     fn wire_sse(event: &str, data: Value) -> WireEvent {
         WireEvent {
             protocol: OPENAI_PROTOCOL.to_owned(),
@@ -402,6 +528,7 @@ impl ResponsesStreamEmitter {
         status: &str,
         output: Vec<Value>,
         usage: Option<&AeonUsage>,
+        include_output_text: bool,
     ) -> Value {
         let usage_val = if status == "completed" {
             let u = usage.cloned().unwrap_or_default();
@@ -426,7 +553,7 @@ impl ResponsesStreamEmitter {
             "instructions": Value::Null,
             "model": model,
             "output": output,
-            "output_text": self.total_text,
+            "output_text": if include_output_text { self.total_text.as_str() } else { "" },
             "parallel_tool_calls": true,
             "reasoning": {
                 "effort": clamp_effort_for_model(&self.parsed.model, &self.parsed.effort),
@@ -443,7 +570,7 @@ impl ResponsesStreamEmitter {
         }
         self.started = true;
         let initial =
-            self.build_response_object(&self.public_model, "in_progress", Vec::new(), None);
+            self.build_response_object(&self.public_model, "in_progress", Vec::new(), None, true);
         let seq0 = self.next_seq();
         let mut obs = ResponseObservation::new("http_sse");
         obs.status_code = Some(200);
@@ -497,7 +624,7 @@ impl ResponsesStreamEmitter {
 
         let seq1 = self.next_seq();
         if !self
-            .emit(UpstreamAdapterEvent::new(ExecutionEvent::wire(
+            .emit_wire_if_bounded(UpstreamAdapterEvent::new(ExecutionEvent::wire(
                 Self::wire_sse(
                     "response.reasoning_summary_text.done",
                     json!({
@@ -517,7 +644,7 @@ impl ResponsesStreamEmitter {
 
         let seq2 = self.next_seq();
         if !self
-            .emit(UpstreamAdapterEvent::new(ExecutionEvent::wire(
+            .emit_wire_if_bounded(UpstreamAdapterEvent::new(ExecutionEvent::wire(
                 Self::wire_sse(
                     "response.reasoning_summary_part.done",
                     json!({
@@ -536,7 +663,7 @@ impl ResponsesStreamEmitter {
         }
 
         let seq3 = self.next_seq();
-        self.emit(UpstreamAdapterEvent::new(ExecutionEvent::wire(
+        self.emit_wire_if_bounded(UpstreamAdapterEvent::new(ExecutionEvent::wire(
             Self::wire_sse(
                 "response.output_item.done",
                 json!({
@@ -566,7 +693,7 @@ impl ResponsesStreamEmitter {
 
         let seq1 = self.next_seq();
         if !self
-            .emit(UpstreamAdapterEvent::new(ExecutionEvent::wire(
+            .emit_wire_if_bounded(UpstreamAdapterEvent::new(ExecutionEvent::wire(
                 Self::wire_sse(
                     "response.output_text.done",
                     json!({
@@ -586,7 +713,7 @@ impl ResponsesStreamEmitter {
 
         let seq2 = self.next_seq();
         if !self
-            .emit(UpstreamAdapterEvent::new(ExecutionEvent::wire(
+            .emit_wire_if_bounded(UpstreamAdapterEvent::new(ExecutionEvent::wire(
                 Self::wire_sse(
                     "response.content_part.done",
                     json!({
@@ -606,7 +733,7 @@ impl ResponsesStreamEmitter {
 
         let seq3 = self.next_seq();
         self.text_buf.clear();
-        self.emit(UpstreamAdapterEvent::new(ExecutionEvent::wire(
+        self.emit_wire_if_bounded(UpstreamAdapterEvent::new(ExecutionEvent::wire(
             Self::wire_sse(
                 "response.output_item.done",
                 json!({
@@ -787,35 +914,40 @@ impl ResponsesStreamEmitter {
                 return false;
             }
 
-            let seq2 = self.next_seq();
-            if !self
-                .emit(UpstreamAdapterEvent::new(ExecutionEvent {
-                    facts: vec![CanonicalEvent::ToolCallDelta {
-                        index: out_idx,
-                        id: tc.call_id.clone(),
-                        name: Some(tc.name.clone()),
-                        arguments: tc.custom_input.clone(),
-                    }],
-                    wire: Some(Self::wire_sse(
-                        "response.custom_tool_call_input.delta",
-                        json!({
-                            "type": "response.custom_tool_call_input.delta",
-                            "sequence_number": seq2,
-                            "item_id": item_id,
-                            "output_index": out_idx,
-                            "delta": tc.custom_input,
-                        }),
-                    )),
-                    host: None,
-                }))
-                .await
+            for (chunk_idx, piece) in split_utf8_chunks(&tc.custom_input, MAX_DELTA_CHUNK_BYTES)
+                .into_iter()
+                .enumerate()
             {
-                return false;
+                let seq2 = self.next_seq();
+                if !self
+                    .emit(UpstreamAdapterEvent::new(ExecutionEvent {
+                        facts: vec![CanonicalEvent::ToolCallDelta {
+                            index: out_idx,
+                            id: tc.call_id.clone(),
+                            name: (chunk_idx == 0).then(|| tc.name.clone()),
+                            arguments: piece.to_owned(),
+                        }],
+                        wire: Some(Self::wire_sse(
+                            "response.custom_tool_call_input.delta",
+                            json!({
+                                "type": "response.custom_tool_call_input.delta",
+                                "sequence_number": seq2,
+                                "item_id": item_id,
+                                "output_index": out_idx,
+                                "delta": piece,
+                            }),
+                        )),
+                        host: None,
+                    }))
+                    .await
+                {
+                    return false;
+                }
             }
 
             let seq3 = self.next_seq();
             if !self
-                .emit(UpstreamAdapterEvent::new(ExecutionEvent::wire(
+                .emit_wire_if_bounded(UpstreamAdapterEvent::new(ExecutionEvent::wire(
                     Self::wire_sse(
                         "response.custom_tool_call_input.done",
                         json!({
@@ -833,7 +965,7 @@ impl ResponsesStreamEmitter {
             }
 
             let seq4 = self.next_seq();
-            self.emit(UpstreamAdapterEvent::new(ExecutionEvent::wire(
+            self.emit_wire_if_bounded(UpstreamAdapterEvent::new(ExecutionEvent::wire(
                 Self::wire_sse(
                     "response.output_item.done",
                     json!({
@@ -891,35 +1023,40 @@ impl ResponsesStreamEmitter {
                 return false;
             }
 
-            let seq2 = self.next_seq();
-            if !self
-                .emit(UpstreamAdapterEvent::new(ExecutionEvent {
-                    facts: vec![CanonicalEvent::ToolCallDelta {
-                        index: out_idx,
-                        id: tc.call_id.clone(),
-                        name: Some(tc.name.clone()),
-                        arguments: tc.arguments_json.clone(),
-                    }],
-                    wire: Some(Self::wire_sse(
-                        "response.function_call_arguments.delta",
-                        json!({
-                            "type": "response.function_call_arguments.delta",
-                            "sequence_number": seq2,
-                            "item_id": item_id,
-                            "output_index": out_idx,
-                            "delta": tc.arguments_json,
-                        }),
-                    )),
-                    host: None,
-                }))
-                .await
+            for (chunk_idx, piece) in split_utf8_chunks(&tc.arguments_json, MAX_DELTA_CHUNK_BYTES)
+                .into_iter()
+                .enumerate()
             {
-                return false;
+                let seq2 = self.next_seq();
+                if !self
+                    .emit(UpstreamAdapterEvent::new(ExecutionEvent {
+                        facts: vec![CanonicalEvent::ToolCallDelta {
+                            index: out_idx,
+                            id: tc.call_id.clone(),
+                            name: (chunk_idx == 0).then(|| tc.name.clone()),
+                            arguments: piece.to_owned(),
+                        }],
+                        wire: Some(Self::wire_sse(
+                            "response.function_call_arguments.delta",
+                            json!({
+                                "type": "response.function_call_arguments.delta",
+                                "sequence_number": seq2,
+                                "item_id": item_id,
+                                "output_index": out_idx,
+                                "delta": piece,
+                            }),
+                        )),
+                        host: None,
+                    }))
+                    .await
+                {
+                    return false;
+                }
             }
 
             let seq3 = self.next_seq();
             if !self
-                .emit(UpstreamAdapterEvent::new(ExecutionEvent::wire(
+                .emit_wire_if_bounded(UpstreamAdapterEvent::new(ExecutionEvent::wire(
                     Self::wire_sse(
                         "response.function_call_arguments.done",
                         json!({
@@ -937,7 +1074,7 @@ impl ResponsesStreamEmitter {
             }
 
             let seq4 = self.next_seq();
-            self.emit(UpstreamAdapterEvent::new(ExecutionEvent::wire(
+            self.emit_wire_if_bounded(UpstreamAdapterEvent::new(ExecutionEvent::wire(
                 Self::wire_sse(
                     "response.output_item.done",
                     json!({
@@ -970,26 +1107,33 @@ impl ResponsesStreamEmitter {
                     return false;
                 }
                 self.reasoning_text.push_str(&delta);
-                let seq = self.next_seq();
-                self.emit(UpstreamAdapterEvent::new(ExecutionEvent {
-                    facts: vec![CanonicalEvent::ReasoningDelta {
-                        index: self.reasoning_output_index,
-                        text: delta.clone(),
-                    }],
-                    wire: Some(Self::wire_sse(
-                        "response.reasoning_summary_text.delta",
-                        json!({
-                            "type": "response.reasoning_summary_text.delta",
-                            "sequence_number": seq,
-                            "item_id": self.reasoning_item_id,
-                            "output_index": self.reasoning_output_index,
-                            "summary_index": 0,
-                            "delta": delta,
-                        }),
-                    )),
-                    host: None,
-                }))
-                .await
+                for piece in split_utf8_chunks(&delta, MAX_DELTA_CHUNK_BYTES) {
+                    let seq = self.next_seq();
+                    if !self
+                        .emit(UpstreamAdapterEvent::new(ExecutionEvent {
+                            facts: vec![CanonicalEvent::ReasoningDelta {
+                                index: self.reasoning_output_index,
+                                text: piece.to_owned(),
+                            }],
+                            wire: Some(Self::wire_sse(
+                                "response.reasoning_summary_text.delta",
+                                json!({
+                                    "type": "response.reasoning_summary_text.delta",
+                                    "sequence_number": seq,
+                                    "item_id": self.reasoning_item_id,
+                                    "output_index": self.reasoning_output_index,
+                                    "summary_index": 0,
+                                    "delta": piece,
+                                }),
+                            )),
+                            host: None,
+                        }))
+                        .await
+                    {
+                        return false;
+                    }
+                }
+                true
             }
             AeonEvent::TextDelta(delta) => {
                 if !self.ensure_started().await || !self.open_text_if_needed().await {
@@ -997,26 +1141,33 @@ impl ResponsesStreamEmitter {
                 }
                 self.text_buf.push_str(&delta);
                 self.total_text.push_str(&delta);
-                let seq = self.next_seq();
-                self.emit(UpstreamAdapterEvent::new(ExecutionEvent {
-                    facts: vec![CanonicalEvent::TextDelta {
-                        index: self.text_output_index,
-                        text: delta.clone(),
-                    }],
-                    wire: Some(Self::wire_sse(
-                        "response.output_text.delta",
-                        json!({
-                            "type": "response.output_text.delta",
-                            "sequence_number": seq,
-                            "item_id": self.text_item_id,
-                            "output_index": self.text_output_index,
-                            "content_index": 0,
-                            "delta": delta,
-                        }),
-                    )),
-                    host: None,
-                }))
-                .await
+                for piece in split_utf8_chunks(&delta, MAX_DELTA_CHUNK_BYTES) {
+                    let seq = self.next_seq();
+                    if !self
+                        .emit(UpstreamAdapterEvent::new(ExecutionEvent {
+                            facts: vec![CanonicalEvent::TextDelta {
+                                index: self.text_output_index,
+                                text: piece.to_owned(),
+                            }],
+                            wire: Some(Self::wire_sse(
+                                "response.output_text.delta",
+                                json!({
+                                    "type": "response.output_text.delta",
+                                    "sequence_number": seq,
+                                    "item_id": self.text_item_id,
+                                    "output_index": self.text_output_index,
+                                    "content_index": 0,
+                                    "delta": piece,
+                                }),
+                            )),
+                            host: None,
+                        }))
+                        .await
+                    {
+                        return false;
+                    }
+                }
+                true
             }
             AeonEvent::AgentMessageCompleted(text) => {
                 self.fallback_text = text;
@@ -1070,29 +1221,31 @@ impl ResponsesStreamEmitter {
                     }
                     self.text_buf.push_str(&fb);
                     self.total_text.push_str(&fb);
-                    let seq = self.next_seq();
-                    if !self
-                        .emit(UpstreamAdapterEvent::new(ExecutionEvent {
-                            facts: vec![CanonicalEvent::TextDelta {
-                                index: self.text_output_index,
-                                text: fb.clone(),
-                            }],
-                            wire: Some(Self::wire_sse(
-                                "response.output_text.delta",
-                                json!({
-                                    "type": "response.output_text.delta",
-                                    "sequence_number": seq,
-                                    "item_id": self.text_item_id,
-                                    "output_index": self.text_output_index,
-                                    "content_index": 0,
-                                    "delta": fb,
-                                }),
-                            )),
-                            host: None,
-                        }))
-                        .await
-                    {
-                        return false;
+                    for piece in split_utf8_chunks(&fb, MAX_DELTA_CHUNK_BYTES) {
+                        let seq = self.next_seq();
+                        if !self
+                            .emit(UpstreamAdapterEvent::new(ExecutionEvent {
+                                facts: vec![CanonicalEvent::TextDelta {
+                                    index: self.text_output_index,
+                                    text: piece.to_owned(),
+                                }],
+                                wire: Some(Self::wire_sse(
+                                    "response.output_text.delta",
+                                    json!({
+                                        "type": "response.output_text.delta",
+                                        "sequence_number": seq,
+                                        "item_id": self.text_item_id,
+                                        "output_index": self.text_output_index,
+                                        "content_index": 0,
+                                        "delta": piece,
+                                    }),
+                                )),
+                                host: None,
+                            }))
+                            .await
+                        {
+                            return false;
+                        }
                     }
                 }
 
@@ -1150,46 +1303,61 @@ impl ResponsesStreamEmitter {
                     reason,
                 });
 
-                let done_resp = self.build_response_object(
-                    &public_effective_model,
-                    "completed",
-                    self.output_items.clone(),
-                    reported_usage.as_ref(),
-                );
                 let seq = self.next_seq();
-                let mut completed_ev = UpstreamAdapterEvent::new(ExecutionEvent {
-                    facts,
-                    wire: Some(Self::wire_sse(
-                        "response.completed",
-                        json!({
-                            "type": "response.completed",
-                            "sequence_number": seq,
-                            "response": done_resp,
-                        }),
-                    )),
-                    host: None,
-                });
-
                 let mut obs = ResponseObservation::new("http_sse");
                 obs.service_tier = self.applied_service_tier.clone();
-                completed_ev.observation = Some(obs);
 
-                // 附带持久化续接状态，供 Responses previous_response_id 及工具闭环跨轮复用
+                // 附带受控大小的持久化续接状态（严格不超过 CPR 32 KiB 上限）
                 let cont_payload = ContinuationPayload {
                     thread_id,
                     dev_hash: self.parsed.developer_instructions_hash.clone(),
                     pending: pending_snapshot.map(|b| *b),
                     last_usage: usage,
                 };
-                if let Ok(Value::Object(state)) = serde_json::to_value(&cont_payload) {
-                    completed_ev.continuation = Some(UpstreamContinuation {
-                        scope: ContinuationScope::Persisted,
-                        upstream_response_id: self.resp_id.clone(),
-                        state,
-                    });
-                }
+                let bounded_cont = pack_bounded_continuation(&self.resp_id, cont_payload);
 
-                let _ = self.emit(completed_ev).await;
+                // 确保终态 response.completed 单帧不超过 CPR 256 KiB 流信用窗口
+                let encode_completed =
+                    |output: Vec<Value>, include_output_text: bool| -> Option<Vec<u8>> {
+                        let done_resp = self.build_response_object(
+                            &public_effective_model,
+                            "completed",
+                            output,
+                            reported_usage.as_ref(),
+                            include_output_text,
+                        );
+                        let mut ev = UpstreamAdapterEvent::new(ExecutionEvent {
+                            facts: facts.clone(),
+                            wire: Some(Self::wire_sse(
+                                "response.completed",
+                                json!({
+                                    "type": "response.completed",
+                                    "sequence_number": seq,
+                                    "response": done_resp,
+                                }),
+                            )),
+                            host: None,
+                        });
+                        ev.observation = Some(obs.clone());
+                        ev.continuation = bounded_cont.clone();
+                        ev.encode().ok()
+                    };
+
+                let encoded = encode_completed(self.output_items.clone(), true)
+                    .filter(|b| b.len() <= MAX_SAFE_EVENT_BYTES)
+                    .or_else(|| {
+                        encode_completed(self.output_items.clone(), false)
+                            .filter(|b| b.len() <= MAX_SAFE_EVENT_BYTES)
+                    })
+                    .or_else(|| {
+                        encode_completed(
+                            compact_output_items_for_summary(&self.output_items),
+                            false,
+                        )
+                    });
+                if let Some(bytes) = encoded {
+                    let _ = self.sender.send(bytes).await;
+                }
                 false
             }
             AeonEvent::Failed(err) => {

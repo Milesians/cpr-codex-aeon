@@ -1,5 +1,16 @@
 # 发布说明
 
+## v0.2.3
+
+- **修复 Path 1 工具回传 `ThreadService/RespondServerRequest` 必报 HTTP 400 的根因 Bug**：
+  - 将 `result.dynamicToolCallResponse.contentItems` 由裸数组修正为 ASB Proto3 JSON 要求的包装结构 `{ "values": [...] }`，彻底打通 Path 1 原地云端线程续接；消除多步工具链每轮 400 回退重建线程导致的 2–5 秒额外 `Prewarm` 延迟、超长上下文真实缓存未命中以及工具轮估算 `cached = 0` 的问题
+  - Path 1 `RespondServerRequest` 失败时主动关闭已打开的 `Attach` 流，并在 `aeon.path1.fallback` 诊断日志补充 `stage` 与脱敏 `error_code`；同时将工具挂起宽限窗口由 `500ms` 调整为 `150ms`
+- **消除 CPR 插件流协议与边界校验隐患**：
+  - **256 KiB 流信用窗口保护**：对大工具调用参数（`function_call` / `custom_tool_call`）、大段文本和推理增量按 UTF-8 边界切分为 `<= 32 KiB` 分片发送，并对 `.done` 与终态 `response.completed` 实施 `220 KiB` 帧长保护，避免大文件写入等场景触发 `response event exceeds the host stream credit window` 断流
+  - **32 KiB 持久化续接上限保护**：`UpstreamContinuation` 自动精简 `tool_meta_map` 并在超过 `28 KiB` 时逐级降级，杜绝大量 MCP 工具导致完成态被 CPR `attach_continuation` 拒绝
+  - **终态回调竞态修复**：`TurnCompleted` 分支改为先回收 `standby_guard` 并关闭 `Attach` 流后再发送终态事件，消除流关闭与后台回调竞态
+  - **错误字段边界裁剪**：`AsbError::to_upstream_failure` 严格裁剪 `retry_after_ms <= 24h`（防止 7 天周限额重置超时值触发 CPR `invalid_event`）、`status ∈ 400..=599` 与 `code/error_type/message` 长度
+
 ## v0.2.2
 
 - **修复多步工具调用链（3 步及以上）必触发 Path 1 回退重建线程的根因 Bug**：

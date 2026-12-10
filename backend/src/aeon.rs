@@ -37,7 +37,22 @@ const MAX_UNARY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_NDJSON_LINE_BYTES: usize = 32 * 1024 * 1024;
 const TOOL_CALL_SETTLE_MS: u64 = 250;
 /// 工具调用挂起后若 250ms 内尚未收到真实 `threadTokenUsageUpdated`，最多额外等待的宽限窗口（收到即刻返回）
-const TOOL_USAGE_GRACE_MS: u64 = 500;
+const TOOL_USAGE_GRACE_MS: u64 = 150;
+/// CPR `failure_error` 硬性约束：`retry_after_ms <= 24h`、`code/error_type <= 256B`、`message <= 64KiB`
+const MAX_UPSTREAM_RETRY_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
+const MAX_UPSTREAM_ERROR_MESSAGE_BYTES: usize = 8 * 1024;
+const MAX_UPSTREAM_ERROR_TAG_BYTES: usize = 256;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
 
 #[derive(Debug, Clone)]
 pub struct AsbError {
@@ -53,7 +68,7 @@ pub struct AsbError {
 impl AsbError {
     #[must_use]
     pub fn to_upstream_failure(&self) -> UpstreamFailure {
-        let status = self.http_status;
+        let status = self.http_status.filter(|s| (400..=599).contains(s));
         let kind = if self.context_window_exceeded {
             UpstreamFailureKind::InvalidRequest
         } else {
@@ -82,19 +97,25 @@ impl AsbError {
             Some("context_length_exceeded".to_owned())
         } else {
             self.error_code
-                .clone()
-                .or_else(|| self.codex_error_info.clone())
+                .as_deref()
+                .or(self.codex_error_info.as_deref())
+                .map(|c| truncate_utf8_bytes(c, MAX_UPSTREAM_ERROR_TAG_BYTES))
         };
         UpstreamFailure {
             kind,
-            error_type: self.error_type.clone(),
+            error_type: self
+                .error_type
+                .as_deref()
+                .map(|t| truncate_utf8_bytes(t, MAX_UPSTREAM_ERROR_TAG_BYTES)),
             status: if self.context_window_exceeded {
                 Some(status.unwrap_or(400))
             } else {
                 status
             },
-            retry_after_ms: self.retry_after_ms,
-            message: self.message.clone(),
+            retry_after_ms: self
+                .retry_after_ms
+                .map(|ms| ms.min(MAX_UPSTREAM_RETRY_AFTER_MS)),
+            message: truncate_utf8_bytes(&self.message, MAX_UPSTREAM_ERROR_MESSAGE_BYTES),
             code,
         }
     }
@@ -925,6 +946,13 @@ impl AbortOnDrop {
             h.abort();
         }
     }
+
+    async fn abort_and_wait(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(200), h).await;
+        }
+    }
 }
 
 impl Drop for AbortOnDrop {
@@ -1549,7 +1577,10 @@ async fn pump_attach_stream(
                 return Err(asb_err);
             }
 
-            standby_guard.abort();
+            // 先回收后台预热任务并关闭上游 Attach 流，再发出 TurnCompleted，
+            // 避免 emitter 提前结束 RPC 流后 stream.close / standby 回调竞争已关闭的父调用
+            standby_guard.abort_and_wait().await;
+            stream.close().await;
             ensure_usage_or_estimate(
                 &mut latest_usage,
                 parsed,
@@ -1572,7 +1603,6 @@ async fn pump_attach_stream(
                     pending_snapshot: None,
                 })
                 .await;
-            stream.close().await;
             return Ok(PumpOutcome {
                 completed: true,
                 parked_for_tools: false,
@@ -1581,7 +1611,7 @@ async fn pump_attach_stream(
         }
     }
 
-    standby_guard.abort();
+    standby_guard.abort_and_wait().await;
     stream.close().await;
 
     if client_cancelled {
@@ -1805,9 +1835,11 @@ async fn run_aeon_turn_inner(
             let thread_id = pending.thread_id.clone();
             let mut turn_id = pending.turn_id.clone();
             let mut resumed = false;
+            let mut path1_stage = "open_attach";
 
             let path1_res: Result<PumpOutcome, AsbError> = async {
-                let (attach_body, http_ver) = open_attach(host, &thread_id).await?;
+                let (mut attach_body, http_ver) = open_attach(host, &thread_id).await?;
+                path1_stage = "respond_server_request";
                 let by_call_id: HashMap<&str, &crate::translator::ToolResultInput> = parsed
                     .tool_results
                     .iter()
@@ -1831,7 +1863,8 @@ async fn run_aeon_turn_inner(
                         ),
                     };
                     let content_items = normalize_tool_output_items(content);
-                    call_asb_unary(
+                    // ASB Proto3 JSON 要求 repeated 包装消息使用 `{ "values": [...] }`
+                    if let Err(err) = call_asb_unary(
                         host,
                         RPC_RESPOND_SERVER_REQUEST,
                         json!({
@@ -1839,15 +1872,20 @@ async fn run_aeon_turn_inner(
                             "requestId": entry.request_id,
                             "result": {
                                 "dynamicToolCallResponse": {
-                                    "contentItems": content_items,
+                                    "contentItems": { "values": content_items },
                                     "success": success,
                                 }
                             }
                         }),
                     )
-                    .await?;
+                    .await
+                    {
+                        let _ = attach_body.close().await;
+                        return Err(err);
+                    }
                 }
                 resumed = true;
+                path1_stage = "pump";
 
                 let _ = tx
                     .send(AeonEvent::ThreadReady {
@@ -1917,8 +1955,19 @@ async fn run_aeon_turn_inner(
                         fallback_from_path1 = true;
                         let mut fields = BTreeMap::new();
                         fields.insert("reason".to_owned(), json!("rpc_error"));
+                        fields.insert("stage".to_owned(), json!(path1_stage));
                         fields.insert("http_status".to_owned(), json!(err.http_status));
                         fields.insert("resumed".to_owned(), json!(resumed));
+                        if let Some(code) = err
+                            .error_code
+                            .as_deref()
+                            .or(err.codex_error_info.as_deref())
+                        {
+                            fields.insert(
+                                "error_code".to_owned(),
+                                json!(truncate_utf8_bytes(code, 64)),
+                            );
+                        }
                         host::log(host, LogLevel::Warn, "aeon.path1.fallback", fields).await;
                     } else {
                         return Err(err);

@@ -1636,5 +1636,208 @@ async fn multi_step_tool_chain_does_not_replay_answered_requests_and_estimates_c
         .collect();
     assert_eq!(responded_ids, vec!["101", "102"]);
 
+    // 关键协议断言：RespondServerRequest 的 contentItems 必须符合 ASB Proto3 JSON 包装 `{ "values": [...] }`
+    for (_, body) in host
+        .upstream_seen
+        .iter()
+        .filter(|(m, _)| m.ends_with("/RespondServerRequest"))
+    {
+        let items = body["request"]["result"]["dynamicToolCallResponse"]["contentItems"]["values"]
+            .as_array()
+            .expect("RespondServerRequest contentItems must be Proto3 { values: [...] }");
+        assert!(
+            !items.is_empty(),
+            "RespondServerRequest contentItems.values must not be empty"
+        );
+        assert!(
+            items[0]["inputText"]["text"].is_string(),
+            "RespondServerRequest item must encode inputText.text"
+        );
+    }
+
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn large_tool_call_continuation_and_7day_retry_after_respect_cpr_limits() {
+    let cfg = json!({
+        "groupIds": ["grp_enabled"],
+        "modelPrefix": "aeon/"
+    });
+    let mut host = FakeHost::new(cfg.clone());
+    host.add_account("acct_2", "oauth", true, "ready", &["grp_enabled"]);
+    let mut peer = Peer::start(cfg).await;
+    let _ = peer
+        .call(
+            &mut host,
+            Stage::Registration,
+            "upstream_adapter.register",
+            json!({}),
+            Vec::new(),
+        )
+        .await;
+
+    // 1. 测试 160 KiB 超大工具调用参数 + 500 个工具元数据：
+    //    - 单帧必须 <= 256 KiB（避免撞穿 CPR 响应流信用窗口）
+    //    - ToolCallDelta 分片重组必须完整无损
+    //    - UpstreamContinuation 必须 <= 32 KiB（避免 CPR attach_continuation 拒绝完成态）
+    let big_content = "中A".repeat(42_000); // ~168 KiB UTF-8
+    let big_args = json!({ "path": "big.txt", "content": big_content });
+    let expected_args_json = serde_json::to_string(&big_args).unwrap();
+
+    host.push_upstream_json(
+        200,
+        json!({ "result": { "thread": { "id": "thr_big_1" } } }),
+    );
+    host.push_upstream_ndjson(&[json!({
+        "result": {
+            "serverRequest": {
+                "itemToolCall": {
+                    "id": { "integer": "901" },
+                    "params": {
+                        "turnId": "turn_big_1",
+                        "callId": "call_big_1",
+                        "tool": "local__write_file",
+                        "arguments": big_args
+                    }
+                }
+            }
+        }
+    })]);
+    host.push_upstream_json(200, json!({ "result": { "turn": { "id": "turn_big_1" } } }));
+
+    // 构造 400 个带长名字的工具以压测 32 KiB 续接状态上限
+    let mut many_tools = vec![json!({
+        "type": "function",
+        "name": "write_file",
+        "parameters": { "type": "object" }
+    })];
+    for i in 0..400 {
+        many_tools.push(json!({
+            "type": "custom",
+            "name": format!("custom_workspace_tool_with_a_very_long_name_{i:04}_padding_xxxx")
+        }));
+    }
+
+    let req1 = UpstreamAdapterRequest {
+        adapter_id: "codex-aeon".into(),
+        provider: BuiltinProvider::OpenAi,
+        upstream_model: "aeon/gpt-6.2-sol".into(),
+        client_key_id: "key_1".into(),
+        account_id: "acct_2".into(),
+        credential_revision: 1,
+        protocol: "openai".into(),
+        client_transport: "http_sse".into(),
+        fast_mode: "default".into(),
+        request_elapsed_ms: 0,
+        headers: Vec::new(),
+        continuation: None,
+    };
+    let body1 = serde_json::to_vec(&json!({
+        "model": "aeon/gpt-6.2-sol",
+        "tools": many_tools,
+        "input": "Write a very large file"
+    }))
+    .unwrap();
+    let (_, _, chunks1) = peer
+        .call(
+            &mut host,
+            Stage::Upstream,
+            "upstream_adapter.execute",
+            json!({}),
+            req1.encode(body1).unwrap(),
+        )
+        .await;
+
+    assert!(!chunks1.is_empty());
+    for (idx, chunk) in chunks1.iter().enumerate() {
+        assert!(
+            chunk.len() <= 256 * 1024,
+            "chunk {idx} size {} exceeded CPR 256 KiB stream credit window",
+            chunk.len()
+        );
+    }
+
+    let decoded1: Vec<UpstreamAdapterEvent> = chunks1
+        .iter()
+        .map(|c| UpstreamAdapterEvent::decode(c).unwrap())
+        .collect();
+    let delta_chunks: Vec<&str> = decoded1
+        .iter()
+        .flat_map(|e| e.event.facts.iter())
+        .filter_map(|f| match f {
+            CanonicalEvent::ToolCallDelta { arguments, .. } => Some(arguments.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        delta_chunks.len() >= 4,
+        "expected large tool arguments to be split into <= 32 KiB chunks, got {}",
+        delta_chunks.len()
+    );
+    assert_eq!(delta_chunks.concat(), expected_args_json);
+
+    let last_ev = decoded1.last().expect("expected completed event");
+    let cont = last_ev
+        .continuation
+        .as_ref()
+        .expect("expected bounded continuation");
+    let cont_bytes = serde_json::to_vec(cont).unwrap().len();
+    assert!(
+        cont_bytes <= 32 * 1024,
+        "continuation size {cont_bytes} exceeded CPR 32 KiB limit"
+    );
+
+    // 2. 测试 429 7 天重置（resets_in_seconds = 604800 > 24h）裁剪为 <= 24h，避免 CPR invalid_event
+    host.push_upstream_json(
+        429,
+        json!({
+            "error": {
+                "type": "usage_limit_reached",
+                "code": "usage_limit_reached",
+                "message": "Weekly limit reached",
+                "resets_in_seconds": 604_800
+            }
+        }),
+    );
+    let req2 = UpstreamAdapterRequest {
+        adapter_id: "codex-aeon".into(),
+        provider: BuiltinProvider::OpenAi,
+        upstream_model: "aeon/gpt-6.2-sol".into(),
+        client_key_id: "key_1".into(),
+        account_id: "acct_2".into(),
+        credential_revision: 1,
+        protocol: "openai".into(),
+        client_transport: "http_sse".into(),
+        fast_mode: "default".into(),
+        request_elapsed_ms: 0,
+        headers: Vec::new(),
+        continuation: None,
+    };
+    let body2 = serde_json::to_vec(&json!({
+        "model": "aeon/gpt-6.2-sol",
+        "input": "hello"
+    }))
+    .unwrap();
+    let (_, _, chunks2) = peer
+        .call(
+            &mut host,
+            Stage::Upstream,
+            "upstream_adapter.execute",
+            json!({}),
+            req2.encode(body2).unwrap(),
+        )
+        .await;
+    let decoded2: Vec<UpstreamAdapterEvent> = chunks2
+        .iter()
+        .map(|c| UpstreamAdapterEvent::decode(c).unwrap())
+        .collect();
+    let failure = decoded2
+        .iter()
+        .find_map(|e| e.failure.as_ref())
+        .expect("expected UpstreamFailure on 429");
+    assert_eq!(failure.kind, UpstreamFailureKind::QuotaExhausted);
+    assert_eq!(failure.retry_after_ms, Some(24 * 60 * 60 * 1000));
+
     peer.shutdown().await;
 }
