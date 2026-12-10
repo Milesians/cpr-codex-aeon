@@ -3,7 +3,7 @@
   "name": "cpr-codex-aeon",
   "displayName": "Codex Aeon 上游适配器",
   "publisher": "milesians",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "按 CPR 分组为 OpenAI OAuth 账号开启 Codex Cloud Aeon（aeon_child）上游链路，默认以 aeon/ 前缀原生发布模型目录并支持多轮会话与工具调用闭环",
   "license": "MIT",
   "author": "Milesians",

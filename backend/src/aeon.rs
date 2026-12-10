@@ -5,20 +5,22 @@
 //! - 单次调用内支持并发维持 `ThreadService/Attach`（`application/x-ndjson`）与
 //!   `Prewarm` / `Resume` / `AddUserMessage` / `RespondServerRequest` / `InterruptTurn`
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gateway_plugin_sdk::{
     PluginFault,
     call::{
-        host::{AccountHttpRequest, HttpRequest},
+        host::{AccountHttpRequest, HttpRequest, LogLevel},
         upstream_adapter::{UpstreamFailure, UpstreamFailureKind, UpstreamHttpRequest},
     },
     client::{CallCancellation, HostClient, HostHttpBody, HostHttpResponse},
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+
+use crate::host;
 
 use crate::models::{
     ASB_GRPC_FULL_URL, ASB_GRPC_PATH, CODEX_ORIGINATOR, CODEX_PRODUCT_SKU, CODEX_USER_AGENT,
@@ -34,6 +36,8 @@ use crate::translator::{
 const MAX_UNARY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_NDJSON_LINE_BYTES: usize = 32 * 1024 * 1024;
 const TOOL_CALL_SETTLE_MS: u64 = 250;
+/// 工具调用挂起后若 250ms 内尚未收到真实 `threadTokenUsageUpdated`，最多额外等待的宽限窗口（收到即刻返回）
+const TOOL_USAGE_GRACE_MS: u64 = 500;
 
 #[derive(Debug, Clone)]
 pub struct AsbError {
@@ -929,6 +933,20 @@ impl Drop for AbortOnDrop {
     }
 }
 
+fn align_down_cache_block(tokens: u64) -> u64 {
+    if tokens < 1024 {
+        0
+    } else {
+        (tokens / 128) * 128
+    }
+}
+
+fn has_real_usage(usage: &Option<AeonUsage>) -> bool {
+    usage
+        .as_ref()
+        .is_some_and(|u| !u.estimated && (u.input_tokens > 0 || u.output_tokens > 0))
+}
+
 fn synthesize_estimated_usage(
     parsed: &ParsedRequest,
     prior_usage: Option<&AeonUsage>,
@@ -945,9 +963,16 @@ fn synthesize_estimated_usage(
     if est_in == 0 && est_out == 0 {
         return None;
     }
+    // 续接已有云端线程时，上一轮已处理的前缀（prior_in）已进入 Prompt Cache，
+    // 按 OpenAI 128-token 缓存块向下对齐估算，避免把热线程工具轮误记成 0% 缓存命中导致全额计费
+    let est_cached = if prior_in >= 1024 {
+        align_down_cache_block(prior_in.min(est_in))
+    } else {
+        0
+    };
     Some(AeonUsage {
         input_tokens: est_in,
-        cached_input_tokens: 0,
+        cached_input_tokens: est_cached,
         cache_write_input_tokens: 0,
         output_tokens: est_out,
         reasoning_output_tokens: 0,
@@ -1025,7 +1050,8 @@ async fn pump_attach_stream(
     let mut emitted_output_chars: usize = 0;
     let mut collected_tool_calls: Vec<ResolvedToolCall> = Vec::new();
     let mut seen_new_req_ids: HashSet<String> = HashSet::new();
-    let mut settle_deadline: Option<Instant> = None;
+    let mut tool_settle_deadline: Option<Instant> = None;
+    let mut usage_grace_deadline: Option<Instant> = None;
     let mut reattached_once = false;
     let mut standby_spawned = false;
     let mut standby_guard = AbortOnDrop(None);
@@ -1059,7 +1085,17 @@ async fn pump_attach_stream(
             })));
         }
 
-        let next_env = if let Some(deadline) = settle_deadline {
+        let active_deadline = if parked_for_tools {
+            if has_real_usage(&latest_usage) {
+                tool_settle_deadline
+            } else {
+                usage_grace_deadline.or(tool_settle_deadline)
+            }
+        } else {
+            None
+        };
+
+        let next_env = if let Some(deadline) = active_deadline {
             let now = Instant::now();
             if now >= deadline {
                 break;
@@ -1198,7 +1234,10 @@ async fn pump_attach_stream(
                 collected_tool_calls.push(resolved.clone());
                 let _ = tx.send(AeonEvent::ToolCall(resolved)).await;
                 parked_for_tools = true;
-                settle_deadline = Some(Instant::now() + Duration::from_millis(TOOL_CALL_SETTLE_MS));
+                let now = Instant::now();
+                tool_settle_deadline = Some(now + Duration::from_millis(TOOL_CALL_SETTLE_MS));
+                usage_grace_deadline =
+                    Some(now + Duration::from_millis(TOOL_CALL_SETTLE_MS + TOOL_USAGE_GRACE_MS));
                 continue;
             }
 
@@ -1452,6 +1491,12 @@ async fn pump_attach_stream(
                 if !is_stale_replay {
                     latest_usage = Some(candidate.clone());
                     let _ = tx.send(AeonEvent::Usage(candidate)).await;
+                    if parked_for_tools
+                        && has_real_usage(&latest_usage)
+                        && tool_settle_deadline.is_some_and(|d| Instant::now() >= d)
+                    {
+                        break;
+                    }
                 }
             }
             continue;
@@ -1770,6 +1815,10 @@ async fn run_aeon_turn_inner(
                     .collect();
 
                 for entry in pending.calls.iter_mut().filter(|c| !c.answered) {
+                    if pending.answered_request_ids.contains(&entry.request_id) {
+                        entry.answered = true;
+                        continue;
+                    }
                     entry.answered = true;
                     pending
                         .answered_request_ids
@@ -1849,6 +1898,10 @@ async fn run_aeon_turn_inner(
                 Ok(outcome) if outcome.context_overflow_recoverable && can_fallback => {
                     session.clear_pending_turn(&thread_id);
                     fallback_from_path1 = true;
+                    let mut fields = BTreeMap::new();
+                    fields.insert("reason".to_owned(), json!("context_overflow"));
+                    fields.insert("resumed".to_owned(), json!(resumed));
+                    host::log(host, LogLevel::Warn, "aeon.path1.fallback", fields).await;
                 }
                 Ok(outcome) => {
                     if !outcome.parked_for_tools {
@@ -1862,11 +1915,29 @@ async fn run_aeon_turn_inner(
                         resumed || matches!(err.http_status, Some(401 | 429)) || !can_fallback;
                     if !fatal || (can_fallback && err.context_window_exceeded && !resumed) {
                         fallback_from_path1 = true;
+                        let mut fields = BTreeMap::new();
+                        fields.insert("reason".to_owned(), json!("rpc_error"));
+                        fields.insert("http_status".to_owned(), json!(err.http_status));
+                        fields.insert("resumed".to_owned(), json!(resumed));
+                        host::log(host, LogLevel::Warn, "aeon.path1.fallback", fields).await;
                     } else {
                         return Err(err);
                     }
                 }
             }
+        } else {
+            let mut fields = BTreeMap::new();
+            fields.insert("tool_result_count".to_owned(), json!(call_ids.len()));
+            fields.insert(
+                "has_continuation".to_owned(),
+                json!(
+                    continuation
+                        .as_ref()
+                        .and_then(|c| c.pending.as_ref())
+                        .is_some()
+                ),
+            );
+            host::log(host, LogLevel::Debug, "aeon.path1.miss", fields).await;
         }
     }
 

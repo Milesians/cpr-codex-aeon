@@ -1377,6 +1377,8 @@ pub fn parse_responses_request(
                             .unwrap_or(Value::String(String::new())),
                         is_error: false,
                     });
+                } else if matches!(ty, "reasoning" | "item_reference") {
+                    continue;
                 } else {
                     break;
                 }

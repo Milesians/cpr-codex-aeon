@@ -255,6 +255,18 @@ impl SessionManager {
         entry.in_flight = false;
         entry.updated_at = now;
         entry.answered_request_ids.extend(answered_request_ids);
+        // 同步将此前在本地克隆中已回传的旧工具调用标记为 answered，防止下一轮 Path 1 重复回传同一 request_id
+        for existing in &mut entry.calls {
+            if !existing.answered && entry.answered_request_ids.contains(&existing.request_id) {
+                existing.answered = true;
+            }
+        }
+        let answered_cids: Vec<String> = entry
+            .calls
+            .iter()
+            .filter(|c| c.answered)
+            .map(|c| c.call_id.clone())
+            .collect();
 
         let mut new_call_ids = Vec::with_capacity(calls.len());
         for c in calls {
@@ -263,6 +275,14 @@ impl SessionManager {
                 *existing = c;
             } else {
                 entry.calls.push(c);
+            }
+        }
+        for old_cid in answered_cids {
+            if !new_call_ids.iter().any(|nc| nc == &old_cid) {
+                let key = Self::acct_key(account_id, &old_cid);
+                if inner.pending_by_account_call.get(&key).map(String::as_str) == Some(thread_id) {
+                    inner.pending_by_account_call.remove(&key);
+                }
             }
         }
         for cid in new_call_ids {

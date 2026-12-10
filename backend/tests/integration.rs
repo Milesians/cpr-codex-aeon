@@ -1449,3 +1449,192 @@ async fn zero_usage_mode_reports_zero_tokens_to_cpr_and_downstream() {
 
     peer.shutdown().await;
 }
+
+#[tokio::test]
+async fn multi_step_tool_chain_does_not_replay_answered_requests_and_estimates_cached_prefix() {
+    let cfg = json!({
+        "groupIds": ["grp_aeon"],
+        "modelPrefix": "aeon/"
+    });
+    let mut host = FakeHost::new(cfg.clone());
+    host.add_account("acct_1", "oauth", true, "ready", &["grp_aeon"]);
+    let mut peer = Peer::start(cfg).await;
+
+    let _ = peer
+        .call(
+            &mut host,
+            Stage::Registration,
+            "upstream_adapter.register",
+            json!({}),
+            Vec::new(),
+        )
+        .await;
+
+    // Step 1: 首次 Prewarm -> 挂起 call_1 (req 101)，刻意不推送 threadTokenUsageUpdated
+    host.push_upstream_json(
+        200,
+        json!({ "result": { "thread": { "id": "thr_chain_1" } } }),
+    );
+    host.push_upstream_ndjson(&[
+        json!({ "result": { "serverRequest": { "itemToolCall": { "id": { "integer": "101" }, "params": { "turnId": "turn_c1", "callId": "call_step_1", "tool": "local__exec_command", "arguments": { "cmd": "step1" } } } } } }),
+    ]);
+    host.push_upstream_json(200, json!({ "result": { "turn": { "id": "turn_c1" } } }));
+
+    let make_req = || UpstreamAdapterRequest {
+        adapter_id: "codex-aeon".to_owned(),
+        provider: BuiltinProvider::OpenAi,
+        upstream_model: "aeon/gpt-6.2-sol".to_owned(),
+        client_key_id: "key_1".to_owned(),
+        account_id: "acct_1".to_owned(),
+        credential_revision: 1,
+        protocol: "openai".to_owned(),
+        client_transport: "http_sse".to_owned(),
+        fast_mode: "default".to_owned(),
+        request_elapsed_ms: 0,
+        headers: Vec::new(),
+        continuation: None,
+    };
+
+    let body1 = serde_json::to_vec(&json!({
+        "model": "aeon/gpt-6.2-sol",
+        "tools": [{ "type": "function", "name": "exec_command", "parameters": { "type": "object" } }],
+        "input": "Run 2 steps"
+    }))
+    .unwrap();
+    let (_, _, chunks1) = peer
+        .call(
+            &mut host,
+            Stage::Upstream,
+            "upstream_adapter.execute",
+            json!({}),
+            make_req().encode(body1).unwrap(),
+        )
+        .await;
+    let decoded1: Vec<UpstreamAdapterEvent> = chunks1
+        .iter()
+        .map(|c| UpstreamAdapterEvent::decode(c).unwrap())
+        .collect();
+    let step1_usage = decoded1
+        .last()
+        .unwrap()
+        .event
+        .facts
+        .iter()
+        .find_map(|f| match f {
+            CanonicalEvent::Usage { usage } => Some(usage),
+            _ => None,
+        })
+        .expect("step 1 should emit estimated usage");
+    assert!(step1_usage.input_tokens.unwrap_or(0) >= 12_000);
+    assert_eq!(step1_usage.cached_tokens, Some(0));
+
+    // Step 2: Path 1 回传 call_step_1 -> 挂起新工具 call_step_2 (req 102)，同样无实时 usage
+    // 此时应复用热线程并在估算中保留已缓存前缀（cached_tokens >= 11_904 且 <= input_tokens）
+    host.push_upstream_ndjson(&[
+        json!({ "result": { "serverRequest": { "itemToolCall": { "id": { "integer": "102" }, "params": { "turnId": "turn_c1", "callId": "call_step_2", "tool": "local__exec_command", "arguments": { "cmd": "step2" } } } } } }),
+    ]);
+    host.push_upstream_json(200, json!({ "result": {} }));
+
+    let body2 = serde_json::to_vec(&json!({
+        "model": "aeon/gpt-6.2-sol",
+        "tools": [{ "type": "function", "name": "exec_command", "parameters": { "type": "object" } }],
+        "input": [
+            { "role": "user", "content": "Run 2 steps" },
+            { "type": "function_call", "call_id": "call_step_1", "name": "exec_command", "arguments": "{\"cmd\":\"step1\"}" },
+            { "type": "function_call_output", "call_id": "call_step_1", "output": "ok1" }
+        ]
+    }))
+    .unwrap();
+    let (_, _, chunks2) = peer
+        .call(
+            &mut host,
+            Stage::Upstream,
+            "upstream_adapter.execute",
+            json!({}),
+            make_req().encode(body2).unwrap(),
+        )
+        .await;
+    let decoded2: Vec<UpstreamAdapterEvent> = chunks2
+        .iter()
+        .map(|c| UpstreamAdapterEvent::decode(c).unwrap())
+        .collect();
+    let step2_usage = decoded2
+        .last()
+        .unwrap()
+        .event
+        .facts
+        .iter()
+        .find_map(|f| match f {
+            CanonicalEvent::Usage { usage } => Some(usage),
+            _ => None,
+        })
+        .expect("step 2 should emit estimated usage");
+    let step2_in = step2_usage.input_tokens.unwrap_or(0);
+    let step2_cached = step2_usage.cached_tokens.unwrap_or(0);
+    assert!(
+        step2_cached >= 11_904,
+        "expected cached prefix estimate, got {step2_cached}"
+    );
+    assert!(step2_cached <= step2_in);
+    assert_eq!(step2_cached % 128, 0);
+
+    // Step 3: Path 1 回传 call_step_2 -> 只能发一次 RespondServerRequest(102)，绝不能重发 101！
+    host.push_upstream_ndjson(&[
+        json!({ "result": { "notification": { "itemAgentMessageDelta": { "params": { "turnId": "turn_c1", "delta": "All 2 steps done!" } } } } }),
+        json!({ "result": { "notification": { "turnCompleted": { "params": { "turn": { "id": "turn_c1", "status": "TURN_STATUS_COMPLETED" } } } } } }),
+    ]);
+    host.push_upstream_json(200, json!({ "result": {} }));
+
+    let body3 = serde_json::to_vec(&json!({
+        "model": "aeon/gpt-6.2-sol",
+        "tools": [{ "type": "function", "name": "exec_command", "parameters": { "type": "object" } }],
+        "input": [
+            { "role": "user", "content": "Run 2 steps" },
+            { "type": "function_call", "call_id": "call_step_1", "name": "exec_command", "arguments": "{\"cmd\":\"step1\"}" },
+            { "type": "function_call_output", "call_id": "call_step_1", "output": "ok1" },
+            { "type": "function_call", "call_id": "call_step_2", "name": "exec_command", "arguments": "{\"cmd\":\"step2\"}" },
+            { "type": "function_call_output", "call_id": "call_step_2", "output": "ok2" }
+        ]
+    }))
+    .unwrap();
+    let (_, _, chunks3) = peer
+        .call(
+            &mut host,
+            Stage::Upstream,
+            "upstream_adapter.execute",
+            json!({}),
+            make_req().encode(body3).unwrap(),
+        )
+        .await;
+    let decoded3: Vec<UpstreamAdapterEvent> = chunks3
+        .iter()
+        .map(|c| UpstreamAdapterEvent::decode(c).unwrap())
+        .collect();
+    let text3: String = decoded3
+        .iter()
+        .flat_map(|e| e.event.facts.iter())
+        .filter_map(|f| match f {
+            CanonicalEvent::TextDelta { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text3, "All 2 steps done!");
+
+    // 关键断言：全流程只 Prewarm 了 1 次，RespondServerRequest 精准发了 101 和 102 各 1 次
+    let prewarm_count = host
+        .upstream_seen
+        .iter()
+        .filter(|(m, _)| m.ends_with("/Prewarm"))
+        .count();
+    assert_eq!(prewarm_count, 1);
+
+    let responded_ids: Vec<&str> = host
+        .upstream_seen
+        .iter()
+        .filter(|(m, _)| m.ends_with("/RespondServerRequest"))
+        .filter_map(|(_, body)| body["request"]["requestId"].as_str())
+        .collect();
+    assert_eq!(responded_ids, vec!["101", "102"]);
+
+    peer.shutdown().await;
+}

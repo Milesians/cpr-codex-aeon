@@ -1,5 +1,14 @@
 # 发布说明
 
+## v0.2.2
+
+- **修复多步工具调用链（3 步及以上）必触发 Path 1 回退重建线程的根因 Bug**：
+  - 修复 `SessionManager::register_pending_tool_calls` 在第 2 轮工具回传并挂起新工具时，未将第 1 轮已回传的旧工具调用标记为 `answered = true`，导致第 3 轮 Path 1 重复向 ASB 发送旧 `requestId` 的 `RespondServerRequest` 被拒，进而清空挂起状态、反复退回新建 `Prewarm` 线程（造成每两轮锯齿式重建与延迟抖动）
+  - 在 `Path 1` 回传循环增加 `answered_request_ids` 双重防护，并支持跳过工具输出之间夹杂的 `reasoning` / `item_reference` 项；同时为 Path 1 回退与未命中补充脱敏诊断日志（`aeon.path1.fallback` / `aeon.path1.miss`）
+- **修复工具调用挂起轮“假未命中缓存”与 16 倍虚高计费问题**：
+  - 工具调用挂起（`parked_for_tools`）后，在完成 `250ms` 并行工具聚合窗口的基础上，若尚未收到真实 `threadTokenUsageUpdated`，增加最多 `500ms` 的有界宽限等待（收到真实 usage 即刻结束，不空等），显著提高工具轮获取上游真实缓存用量的比例
+  - 若宽限期后仍需触发估算兜底（`synthesize_estimated_usage`），不再硬编码 `cached_input_tokens: 0`：对已续接的热云端线程（`prior_in >= 1024`），按 OpenAI 128-token 缓存块向下对齐估算已缓存前缀（严格满足 `cached <= input`），避免将 95%–99% 实际命中的多轮工具链误记为 0% 缓存命中
+
 ## v0.2.1
 
 - **新增零计费模式开关（`zeroUsage`，默认关闭）**：
